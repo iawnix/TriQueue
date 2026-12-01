@@ -74,4 +74,4 @@ mkdir -p "$HOME/scratch"
 systemctl --user daemon-reload
 systemctl --user enable --now tri-server.service tri-client-fed1.service
 
-echo 'FED1 is ready. Check with: tri_node'
+echo 'FED1 is ready. Check with: tri node'

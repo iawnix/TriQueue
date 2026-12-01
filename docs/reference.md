@@ -63,7 +63,7 @@ suffixes use powers of 1024. GPU device lists are comma-separated.
 | `CUDA_VISIBLE_DEVICES` | Assigned GPU indexes for GPU tasks |
 | `NVIDIA_VISIBLE_DEVICES` | Assigned GPU indexes for GPU tasks |
 
-`TMPDIR` is set to `TRI_SCRATCH`. Use `tri_sub --env KEY=VALUE` for additional
+`TMPDIR` is set to `TRI_SCRATCH`. Use `tri sub --env KEY=VALUE` for additional
 variables. Task-supplied variables are applied after resource verification;
 GPU visibility variables are set from the scheduler's assignment.
 
@@ -88,23 +88,23 @@ not recorded.
 
 ## JSON output and workflow integration
 
-`tri_sub`, `tri_ls`, `tri_stat`, `tri_node`, `tri_del`, `tri_clean`, and `tri_user`
-support `--json`. `tri_log` emits task output without a JSON wrapper.
+All `tri` subcommands except `tri log` and `tri top` support the global `--json`
+flag. `tri log` emits raw task output without a JSON wrapper.
 
 | Command | JSON result |
 | --- | --- |
-| `tri_sub --json` | Object with `task`, `created`, and `deduplicated` |
-| `tri_ls --json` | Array of tasks |
-| `tri_stat --json` | Array of tasks in the queue view |
-| `tri_stat ID --json` | One task object |
-| `tri_stat ID --history --json` or `--events --json` | Object with `attempts` and `events` |
-| `tri_stat --external-id ID --json` | One task object |
-| `tri_del ID --json` | Updated task object |
-| `tri_node --json` | Array of node objects |
-| `tri_clean --json` | Object with `removed` count |
-| `tri_user [me\|add\|set-*\|enable\|disable] --json` | One user object |
-| `tri_user list --json` | Array of user objects |
-| `tri_user test-mail --json` | Object with delivery `message` |
+| `tri sub --json` | Object with `task`, `created`, and `deduplicated` |
+| `tri ls --json` | Array of active tasks (`--all` includes terminal history) |
+| `tri show ID --json` | One task object |
+| `tri show ID --history --json` or `--events --json` | Object with `attempts` and `events` |
+| `tri show --external-id ID --json` | One task object |
+| `tri cancel ID --json` | Updated task object |
+| `tri node --json` | Array of node objects |
+| `tri user [me\|add\|set-*\|enable\|disable] --json` | One user object |
+| `tri user ls --json` | Array of user objects |
+| `tri admin confirm-stopped ... --json` | Updated task object |
+| `tri admin clean --json` | Object with `removed` count |
+| `tri admin test-mail --json` | Object with delivery `message` |
 
 Task objects include `id`, `owner`, `spec`, `state`, `node`, resource assignments,
 `attempt`, `lease_id`, `lease_expires_at`, timestamps, `exit_code`, `error`,
@@ -112,7 +112,7 @@ Task objects include `id`, `owner`, `spec`, `state`, `node`, resource assignment
 `completion_reason`, and `recovery_pending`. `spec` contains the submitted command,
 resource requirements, and `mail_events`. Node objects report capacities,
 reservations, running tasks, online status, `quarantined`, and capabilities.
-`tri_node` displays quarantined nodes as `hold`; `tri_top` labels them
+`tri node` displays quarantined nodes as `hold`; `tri top` labels them
 `quarantined`. They receive no new tasks.
 
 Handled request errors in JSON mode return an `error` object with `code`,
@@ -125,9 +125,9 @@ Use `--external-id` for a stable workflow task identity and `--request-id`
 response:
 
 ```bash
-tri_sub --external-id workflow-42-step-1 --request-id submission-42-step-1 \
+tri sub --external-id workflow-42-step-1 --request-id submission-42-step-1 \
   --json -- python3 calculation.py
-tri_stat --external-id workflow-42-step-1 --json
+tri show --external-id workflow-42-step-1 --json
 ```
 
 Repeating either identifier with the same task specification returns the
@@ -140,7 +140,7 @@ old identifier after cleanup can create a new task.
 
 Cancelling a queued task finishes it immediately. Cancelling a running task
 keeps its CPU, memory, and GPU reservations until stopping is confirmed,
-including when the lease expires. Scheduling, `tri_node`, and `tri_top` derive
+including when the lease expires. Scheduling, `tri node`, and `tri top` derive
 reservations from unfinished attempts with a lease. Historical `node`,
 `assigned_cpus`, and `assigned_gpus` fields alone do not reserve capacity.
 
@@ -156,7 +156,7 @@ The task state remains `cancel` in all of these cases:
 
 Lease expiry retains the reservation and quarantines the node. It does not
 prove the process stopped. A delayed completion for the same cancelled attempt
-can subsequently confirm stopping. `tri_clean` never removes unfinished
+can subsequently confirm stopping. `tri admin clean` never removes unfinished
 cancellations or unresolved attempts.
 
 Cancellation heartbeats renew the lease while the node is still stopping the
@@ -189,9 +189,9 @@ verify the old execution is stopped and cannot launch later (for example,
 fence the old node and disable pending launches). Then record that assertion:
 
 ```bash
-tri_stat 123 --confirm-stopped --attempt 1 --reason "old node fenced; pending launches disabled"
+tri admin confirm-stopped 123 --attempt 1 --reason "old node fenced; pending launches disabled"
 # Add --retry only if another execution is desired and max_attempts permits it.
-tri_stat 124 --confirm-stopped --attempt 1 --reason "old execution stopped and launches disabled" --retry
+tri admin confirm-stopped 124 --attempt 1 --reason "old execution stopped and launches disabled" --retry
 ```
 
 The exact attempt, unresolved status, and nonempty reason are required. A
@@ -233,7 +233,7 @@ exit code 78 for unrelated errors, since it is reported as an enforcement failur
 
 `tri-client --check` runs a short-lived CPU-only probe through the configured
 manager. Only a successful probe advertises `resource_enforcement`, which is
-required by `tri_node --check`. With `--task-user ACCOUNT`, the probe uses a
+required by `tri node --check`. With `--task-user ACCOUNT`, the probe uses a
 system unit running under that account. Otherwise it uses a user unit, and
 controller detection reads the user manager's delegated cgroup, not the host
 root. Restart the client to refresh capabilities after host configuration changes.
@@ -245,10 +245,10 @@ stopped, with their reservation retained until stopping is acknowledged.
 ## Execution history
 
 ```bash
-tri_stat 123 --history
-tri_stat 123 --events
-tri_stat 123 --history --events
-tri_stat 123 --history --json
+tri show 123 --history
+tri show 123 --events
+tri show 123 --history --events
+tri show 123 --history --json
 ```
 
 Attempts retain the command, resource allocation, node, lease identity, times,

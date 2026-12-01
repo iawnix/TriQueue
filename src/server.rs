@@ -227,7 +227,7 @@ impl Server {
             });
         }
         anyhow::bail!(
-            "user {username:?} is not registered; ask an administrator to run 'tri_user add {username}'"
+            "user {username:?} is not registered; ask an administrator to run 'tri user add {username}'"
         )
     }
 
@@ -302,7 +302,7 @@ impl Server {
                             if !normalized.is_empty() {
                                 anyhow::ensure!(
                                     has_email,
-                                    "mail notifications requested, but user {username:?} has no email configured; run 'tri_user set-email <EMAIL>'"
+                                    "mail notifications requested, but user {username:?} has no email configured; run 'tri user set-email <EMAIL>'"
                                 );
                             }
                             spec.mail_events = Some(normalized);

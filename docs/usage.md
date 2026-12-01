@@ -7,15 +7,15 @@ the CLI can connect to your server and that job paths exist on the selected node
 ## Submit a command
 
 ```bash
-tri_sub --name hello --cpu 1 --mem 128M -- bash -c 'echo hello'
+tri sub --name hello --cpu 1 --mem 128M -- bash -c 'echo hello'
 ```
 
-`tri_sub` prints the task ID to standard output. Capture it for later commands:
+`tri sub` prints the task ID to standard output. Capture it for later commands:
 
 ```bash
-job_id=$(tri_sub --name calculation --cpu 2 --mem 2G -- python3 calculation.py)
-tri_stat "$job_id"
-tri_log "$job_id" --follow
+job_id=$(tri sub -n calculation -c 2 -m 2G -- python3 calculation.py)
+tri show "$job_id"
+tri log "$job_id" -f
 ```
 
 Commands default to one CPU, no GPUs, and a 1 GiB memory reservation and limit.
@@ -37,7 +37,7 @@ Standard output and standard error are merged into `tri-<id>.out` by default.
 Choose separate files with `--output` and `--error`:
 
 ```bash
-tri_sub --chdir "$PWD" --output 'job-%j.out' --error 'job-%j.err' \
+tri sub --chdir "$PWD" --output 'job-%j.out' --error 'job-%j.err' \
   -- python3 calculation.py
 ```
 
@@ -46,12 +46,12 @@ working directory, even when the task runs in scratch. Absolute paths are used
 as written. If only `--output` is set, standard error also goes to that file.
 
 ```bash
-tri_log "$job_id"
-tri_log "$job_id" --stderr
-tri_log "$job_id" --follow
+tri log "$job_id"
+tri log "$job_id" --stderr
+tri log "$job_id" -f
 ```
 
-`tri_log` reads the recorded path on the machine running the command. It does
+`tri log` reads the recorded path on the machine running the command. It does
 not download output from a compute node, so that path must be accessible there.
 
 ## Submit a job script
@@ -74,7 +74,7 @@ printf 'Task %s is running on %s\n' "$TRI_TASK_ID" "$(hostname)"
 Submit the script directly so that TriQueue reads its header:
 
 ```bash
-tri_sub -- ./job.sh
+tri sub -- ./job.sh
 ```
 
 Directly submitted scripts are executed with Bash and do not need the
@@ -103,7 +103,7 @@ Use `--scratch-cwd=false` to override a script that enables scratch.
 ## GPU jobs
 
 ```bash
-tri_sub --cpu 4 --mem 8G --gpu 1 -- python3 train.py
+tri sub -c 4 -m 8G -g 1 -- python3 train.py
 ```
 
 The scheduler assigns GPU indexes. The client configures systemd device rules
@@ -139,7 +139,7 @@ cp "$scratch/result.txt" "$job_dir/result.txt"
 ```
 
 ```bash
-tri_sub --chdir "$PWD" -- ./scratch-job.sh
+tri sub --chdir "$PWD" -- ./scratch-job.sh
 ```
 
 Copy final results back before the script exits. The client performs best-effort
@@ -156,8 +156,8 @@ do not assume it starts with a unique path for every attempt.
 Use `--after` for prerequisites that must complete successfully:
 
 ```bash
-first=$(tri_sub --name prepare -- python3 prepare.py)
-tri_sub --name analyze --after "$first" -- python3 analyze.py
+first=$(tri sub -n prepare -- python3 prepare.py)
+tri sub -n analyze --after "$first" -- python3 analyze.py
 ```
 
 Repeat `--after` to require multiple tasks. A prerequisite in `fail`, `cancel`,
@@ -168,30 +168,30 @@ Lease expiry moves a running task to `unknown` and quarantines its node while
 keeping resources reserved. It never automatically starts a duplicate. A
 matching heartbeat can recover the same attempt. If recovery is impossible,
 verify the old execution cannot run again before using
-[`tri_stat --confirm-stopped`](reference.md#leases-and-resource-enforcement).
+[`tri admin confirm-stopped`](reference.md#leases-and-resource-enforcement).
 
 `--max-attempts N` bounds explicit retries after a confirmed stop. The number
 includes the initial attempt and defaults to one. Ordinary command failures
-are not automatically retried. `tri_stat ID --history` and `--events` show the
+are not automatically retried. `tri show ID --history` and `--events` show the
 execution records and transitions.
 
 ## Inspect and cancel work
 
 ```bash
-tri_ls
-tri_ls --mine
-tri_ls --user alice
-tri_ls --state run
-tri_stat "$job_id"
-tri_stat --mine
-tri_del "$job_id"
-tri_node --check
-tri_top
+tri ls
+tri ls --all
+tri ls --mine
+tri ls --user alice
+tri ls --state run
+tri show "$job_id"
+tri cancel "$job_id"
+tri node --check
+tri top
 ```
 
-The `TIME` column in `tri_ls` shows elapsed runtime as `HH:MM:SS`, or
+The `TIME` column in `tri ls` shows elapsed runtime as `HH:MM:SS`, or
 `D-HH:MM:SS` for jobs lasting more than a day. Tasks that have not started show
-`--`. In `tri_top`, use `j`/`k` or arrow keys to select a task, `m` to toggle
+`--`. In `tri top`, use `j`/`k` or arrow keys to select a task, `m` to toggle
 between all users and only your own tasks, `c` to request cancellation, `r` to
 refresh, and `q` or Escape to quit.
 
@@ -199,24 +199,24 @@ refresh, and `q` or Escape to quit.
 
 On multi-user hosts, CLI commands authenticate automatically over the local
 `tri-server` Unix socket using Linux kernel peer credentials (`SO_PEERCRED`).
-Administrators manage registered users with `tri_user`:
+Administrators manage registered users with `tri user`:
 
 ```bash
-tri_user add alice --email alice@example.com --mail-type end,fail
-tri_user list
-tri_user set-role alice admin
-tri_user disable bob
-tri_user test-mail
+tri user add alice --email alice@example.com --mail-type end,fail
+tri user ls
+tri user set-role alice admin
+tri user disable bob
+tri admin test-mail
 ```
 
 Any registered user can inspect and update their own email and default
 notification events:
 
 ```bash
-tri_user me
-tri_user set-email alice@example.com
-tri_user set-mail-type end,fail
-tri_sub --mail-type all -- python3 train.py
+tri user me
+tri user set-email alice@example.com
+tri user set-mail-type end,fail
+tri sub --mail-type all -- python3 train.py
 ```
 
 Supported notification events are `begin`, `end`, `fail`, `cancel`, `all`, and
@@ -230,11 +230,11 @@ assuming it has stopped; see [cancellation semantics](reference.md#cancellation-
 ## Clean up task records
 
 ```bash
-tri_clean                         # Records older than 30 days
-tri_clean --older-than 604800      # Records older than seven days
+tri admin clean                         # Records older than 30 days
+tri admin clean --older-than 604800     # Records older than seven days
 ```
 
-`tri_clean --all` removes all records in terminal states, including recent
+`tri admin clean --all` removes all records in terminal states, including recent
 ones. Cleanup removes metadata and associated submission receipts, not log or
 result files. Keep records still needed by dependent tasks or workflow retries.
 Avoid cleaning unconfirmed cancellations; their stop status may still be unresolved.

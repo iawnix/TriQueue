@@ -17,14 +17,14 @@ so you can start with one machine and add nodes later.
 ## Features
 
 - CPU allocation, per-task memory limits, and GPU assignment.
-- Multi-user accounts and RBAC (`tri_user`), authenticating local CLI callers via Linux `SO_PEERCRED` and executing jobs as each user's non-root account.
+- Multi-user accounts and RBAC (`tri user`), authenticating local CLI callers via Linux `SO_PEERCRED` and executing jobs as each user's non-root account.
 - Asynchronous SMTP email notifications for task lifecycle events and administrator quarantine alerts.
 - Job scripts with resource declarations, output paths, and runtime limits.
 - Task dependencies, durable execution history, and explicit retries after a confirmed stop.
 - Quarantine for unresolved executions and support for fragmented CPU allocations.
 - Node-local scratch directories (isolated per user in multi-user mode) for temporary work.
 - JSON output and submission identifiers for workflow integration.
-- A terminal dashboard (`tri_top`) for inspecting the queue, toggling all/mine views, and requesting cancellation.
+- A terminal dashboard (`tri top`) for inspecting the queue, toggling all/mine views, and requesting cancellation.
 
 ## Requirements and scope
 
@@ -103,36 +103,36 @@ In the third terminal, check the node and submit a task:
 
 ```bash
 export TRI_SOCKET="$HOME/.local/state/tri-demo/server.sock"
-tri_node --check
+tri node --check
 mkdir -p "$HOME/tri-demo-jobs"
 cd "$HOME/tri-demo-jobs"
-job_id=$(tri_sub --name hello --cpu 1 --mem 128M -- bash -c 'echo "Hello from TriQueue"')
-tri_stat "$job_id"
-tri_log "$job_id" --follow
-tri_ls
+job_id=$(tri sub -n hello -c 1 -m 128M -- bash -c 'echo "Hello from TriQueue"')
+tri show "$job_id"
+tri log "$job_id" -f
+tri ls --all
 ```
 
-Once the client registers, `tri_node --check` should report `local: ok`.
+Once the client registers, `tri node --check` should report `local: ok`.
 The task should reach `done`, and its log should contain `Hello from TriQueue`.
 Output is also saved to `tri-<id>.out` in the job directory. If the node check
 fails or the task ends in `fail`, see [troubleshooting](docs/deployment.md#troubleshooting).
 
-Run `tri_top` to explore the dashboard. After the task finishes, stop the
+Run `tri top` to explore the dashboard. After the task finishes, stop the
 foreground client and server with Ctrl-C in their respective terminals.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `tri_sub` | Submit a command or job script |
-| `tri_ls` | List tasks |
-| `tri_stat` | Show the queue or inspect a task |
-| `tri_log` | Read or follow task output |
-| `tri_del` | Request task cancellation |
-| `tri_node` | List nodes and check runtime capabilities |
-| `tri_top` | Open the terminal dashboard |
-| `tri_clean` | Remove old task records |
-| `tri_user` | Manage users, roles, and email notification settings |
+| `tri sub` | Submit a command or job script (alias: `submit`) |
+| `tri ls` | Show the active queue (`--all` for full history, `--mine` / `--user`) |
+| `tri show` | Inspect one task, attempt history, or events (alias: `stat`) |
+| `tri log` | Read or follow (`-f`) task output |
+| `tri cancel` | Request task cancellation (alias: `del`) |
+| `tri top` | Open the interactive terminal dashboard |
+| `tri node` | List compute nodes and check runtime capabilities |
+| `tri user` | View/update your profile or manage users (admin) |
+| `tri admin` | Cluster administration (`confirm-stopped`, `clean`, `test-mail`) |
 
 Run a command with `--help` for its options.
 

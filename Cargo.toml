@@ -10,48 +10,16 @@ name = "tri"
 path = "src/lib.rs"
 
 [[bin]]
+name = "tri"
+path = "src/bin/tri.rs"
+
+[[bin]]
 name = "tri-server"
 path = "src/bin/tri-server.rs"
 
 [[bin]]
 name = "tri-client"
 path = "src/bin/tri-client.rs"
-
-[[bin]]
-name = "tri_sub"
-path = "src/bin/tri_sub.rs"
-
-[[bin]]
-name = "tri_ls"
-path = "src/bin/tri_ls.rs"
-
-[[bin]]
-name = "tri_stat"
-path = "src/bin/tri_stat.rs"
-
-[[bin]]
-name = "tri_log"
-path = "src/bin/tri_log.rs"
-
-[[bin]]
-name = "tri_del"
-path = "src/bin/tri_del.rs"
-
-[[bin]]
-name = "tri_node"
-path = "src/bin/tri_node.rs"
-
-[[bin]]
-name = "tri_top"
-path = "src/bin/tri_top.rs"
-
-[[bin]]
-name = "tri_clean"
-path = "src/bin/tri_clean.rs"
-
-[[bin]]
-name = "tri_user"
-path = "src/bin/tri_user.rs"
 
 [dependencies]
 anyhow = "1"

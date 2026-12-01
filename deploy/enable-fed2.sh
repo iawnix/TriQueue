@@ -50,4 +50,4 @@ EOF
 systemctl --user daemon-reload
 systemctl --user restart tri-client.service
 
-echo 'FED2 is ready. Check with: tri-client logs and tri_node on FED1'
+echo 'FED2 is ready. Check with: tri-client logs and tri node on FED1'

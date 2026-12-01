@@ -30,7 +30,7 @@ every node eligible to run the task. Use the same absolute paths on those
 nodes. An NFS share is one option; TriQueue does not configure or require a
 particular shared filesystem.
 
-Log paths must also be accessible from the machine where you run `tri_log`,
+Log paths must also be accessible from the machine where you run `tri log`,
 which reads files directly. Store final outputs on shared or durable storage,
 and use node-local scratch only for temporary files. Match account permissions
 across hosts so jobs can read inputs and write results.
@@ -61,7 +61,7 @@ CLI tools always connect over the local server Unix socket and authenticate
 automatically via Linux kernel peer credentials (`SO_PEERCRED`). For multi-user
 hosts, deploy `deploy/system/tri-server.service` with `/run/tri/server.sock`,
 `TRI_SOCKET_MODE=0666` (or `0660` with a shared group), and `TRI_ADMINS`, then
-manage accounts with `tri_user`. When `TRI_SOCKET` is unset, CLI tools check
+manage accounts with `tri user`. When `TRI_SOCKET` is unset, CLI tools check
 `$XDG_RUNTIME_DIR/tri/server.sock` and fall back to `/run/tri/server.sock`.
 
 ## System-managed compute client (recommended)
@@ -119,7 +119,7 @@ systemctl status tri-client.service
 journalctl -u tri-client.service -n 100
 ```
 
-Then run `tri_node --check` and a representative task through the queue.
+Then run `tri node --check` and a representative task through the queue.
 Normal interactive shell commands remain outside task cgroups.
 
 ## Install systemd user services (requires delegated controls)
@@ -209,11 +209,11 @@ sudo loginctl enable-linger "$USER"
 Check registration and runtime capabilities from the server host:
 
 ```bash
-tri_node --check
-tri_node --json
+tri node --check
+tri node --json
 ```
 
-`tri_node --check` requires reported controller availability and a successful
+`tri node --check` requires reported controller availability and a successful
 runtime resource probe. Each task also verifies its actual limits before its
 command starts. Run representative jobs to validate hardware-specific behavior.
 
@@ -258,7 +258,7 @@ units. To shut down deliberately, stop submitting work and let jobs finish or
 request cancellation and verify confirmation before stopping the services.
 
 Protocol version 3 adds multi-user RBAC over Unix `SO_PEERCRED`, node-only TCP
-isolation, `tri_user` account management, and asynchronous SMTP notifications.
+isolation, `tri user` account management, and asynchronous SMTP notifications.
 Back up the database and update server, compute clients, and CLI tools together;
 version 1 and 2 clients cannot renew against a version 3 server. Expired
 executions keep their reservations and quarantine their node until reconciled or
@@ -272,9 +272,9 @@ expiry, retry behavior, and cancellation migration details.
 | Symptom | What to check |
 | --- | --- |
 | CLI cannot connect | Server status, Unix socket path (`TRI_SOCKET`, `$XDG_RUNTIME_DIR/tri/server.sock`, or `/run/tri/server.sock`), and socket permissions (`TRI_SOCKET_MODE`) |
-| Authentication fails | Identical nonempty `TRI_NODE_TOKEN` (or `TRI_AUTH_TOKEN`) values on server and compute clients, or user registration via `tri_user list` |
+| Authentication fails | Identical nonempty `TRI_NODE_TOKEN` (or `TRI_AUTH_TOKEN`) values on server and compute clients, or user registration via `tri user ls` |
 | No nodes are registered | Client service logs, server reachability, and authentication |
-| `tri_node --check` fails | Run `tri-client --check` on that node; inspect actual delegation and device enforcement, or use system-managed execution |
+| `tri node --check` fails | Run `tri-client --check` on that node; inspect actual delegation and device enforcement, or use system-managed execution |
 | Task stays in `wait` | Requested node, resource capacity, prerequisites, and node availability |
 | Task fails to start | Task `error`, unit logs, working directory, executable paths, and permissions |
 | Task exits with code 78 | Task stderr explains which resource limit failed verification; the command was not started |
@@ -290,7 +290,7 @@ journalctl --user -u tri-server.service -n 100
 journalctl --user -u tri-client.service -n 100
 ```
 
-For a task, inspect `tri_stat TASK_ID` and its output. If needed, inspect the
+For a task, inspect `tri show TASK_ID` and its output. If needed, inspect the
 corresponding `tri-task-TASK_ID-ATTEMPT` unit in the selected manager's journal.
 For system-managed tasks, omit `--user` from service diagnostic commands. Set
 `RUST_LOG=tri=debug` in the service environment to increase application logging.

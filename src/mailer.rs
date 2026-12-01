@@ -239,7 +239,7 @@ pub fn format_quarantine_email(task: &Task) -> (String, String) {
          Resources remain reserved and {node} will not receive new tasks until the\n\
          node reconnects with a matching heartbeat/completion or an administrator\n\
          confirms the execution has stopped:\n\n\
-           tri_stat {} --confirm-stopped --attempt {} --reason \"<verification details>\"\n",
+           tri admin confirm-stopped {} --attempt {} --reason \"<verification details>\"\n",
         task.id,
         task.spec.name,
         task.owner.as_deref().unwrap_or("--"),
