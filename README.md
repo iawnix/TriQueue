@@ -1,8 +1,14 @@
+<p align="center">
+  <img src="docs/assets/triqueue-icon.jpg" alt="TriQueue icon" width="120" />
+</p>
+
 # TriQueue
 
 TriQueue is a lightweight task queue for small Linux clusters, written in Rust.
 Submit shell commands or job scripts, request CPU, memory, and GPU resources,
 and follow their progress from the command line or a terminal dashboard.
+
+![TriQueue architecture overview](docs/assets/triqueue-overview.jpg)
 
 A single `tri-server` stores the queue in SQLite. A `tri-client` on each compute
 node starts tasks through systemd. The server can also run a compute client,
@@ -11,18 +17,22 @@ so you can start with one machine and add nodes later.
 ## Features
 
 - CPU allocation, per-task memory limits, and GPU assignment.
+- Multi-user accounts and RBAC (`tri_user`), authenticating local CLI callers via Linux `SO_PEERCRED` and executing jobs as each user's non-root account.
+- Asynchronous SMTP email notifications for task lifecycle events and administrator quarantine alerts.
 - Job scripts with resource declarations, output paths, and runtime limits.
 - Task dependencies, durable execution history, and explicit retries after a confirmed stop.
 - Quarantine for unresolved executions and support for fragmented CPU allocations.
-- Node-local scratch directories for temporary work.
+- Node-local scratch directories (isolated per user in multi-user mode) for temporary work.
 - JSON output and submission identifiers for workflow integration.
-- A terminal dashboard for inspecting the queue and requesting cancellation.
+- A terminal dashboard (`tri_top`) for inspecting the queue, toggling all/mine views, and requesting cancellation.
 
 ## Requirements and scope
 
-TriQueue is intended for a trusted environment where tasks run as the account
-selected for task execution (the compute client's account in user mode). It does not provide per-user isolation or transfer
-scripts, software, inputs, or results between machines.
+TriQueue is intended for trusted small clusters where compute tasks run as
+configured non-root Linux accounts (either a single account via `TRI_TASK_USER`,
+or per-user accounts via `TRI_ALLOW_USERS`/`TRI_ALLOW_GROUP` on root-owned
+system clients). It does not transfer scripts, software, inputs, or results
+between machines.
 
 To run tasks, each compute node needs:
 
@@ -85,8 +95,9 @@ tri-client --name local --cpus 1 --memory 1G --gpus 0 \
 ```
 
 The demo uses the default unauthenticated TCP setup on loopback. Run it on a
-trusted machine with `TRI_AUTH_TOKEN` unset in both terminals. For a shared
-machine or a network deployment, [configure authentication](docs/deployment.md#connections-and-authentication).
+trusted machine with `TRI_NODE_TOKEN` (and `TRI_AUTH_TOKEN`) unset in both
+terminals. For a shared machine or a network deployment,
+[configure authentication](docs/deployment.md#connections-and-authentication).
 
 In the third terminal, check the node and submit a task:
 
@@ -121,6 +132,7 @@ foreground client and server with Ctrl-C in their respective terminals.
 | `tri_node` | List nodes and check runtime capabilities |
 | `tri_top` | Open the terminal dashboard |
 | `tri_clean` | Remove old task records |
+| `tri_user` | Manage users, roles, and email notification settings |
 
 Run a command with `--help` for its options.
 

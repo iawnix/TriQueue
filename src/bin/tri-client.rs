@@ -21,8 +21,17 @@ struct Args {
     #[arg(long)]
     check: bool,
     /// Run task units through the system manager as this non-root account (client requires root).
-    #[arg(long, env = "TRI_TASK_USER")]
+    #[arg(long, env = "TRI_TASK_USER", conflicts_with_all = ["allow_users", "allow_group"])]
     task_user: Option<String>,
+    /// Allow tasks from these comma-separated non-root Linux accounts (client requires root).
+    #[arg(long, env = "TRI_ALLOW_USERS", value_delimiter = ',')]
+    allow_users: Vec<String>,
+    /// Allow tasks from any non-root Linux account in this group (client requires root).
+    #[arg(long, env = "TRI_ALLOW_GROUP")]
+    allow_group: Option<String>,
+    /// Non-root account to use for `--check` and startup capability probes in multi-user mode.
+    #[arg(long, env = "TRI_CHECK_USER")]
+    check_user: Option<String>,
     #[arg(long, env = "TRI_NODE_ADDRESS", default_value = "unknown")]
     address: String,
     #[arg(long, env = "TRI_NODE_CPUS", default_value_t = 1)]
@@ -37,29 +46,169 @@ struct Args {
     scratch: String,
 }
 
-static TASK_USER: OnceLock<Option<String>> = OnceLock::new();
+#[derive(Debug, Clone)]
+enum ExecutionMode {
+    UserManager {
+        current_user: Option<String>,
+    },
+    SystemSingleUser(String),
+    SystemMultiUser {
+        allow_users: Vec<String>,
+        allow_group: Option<String>,
+        check_user: Option<String>,
+    },
+}
 
-fn task_user() -> Option<&'static str> {
-    TASK_USER.get().and_then(|user| user.as_deref())
+impl ExecutionMode {
+    fn is_system_manager(&self) -> bool {
+        !matches!(self, Self::UserManager { .. })
+    }
+
+    fn probe_user(&self) -> Option<&str> {
+        match self {
+            Self::UserManager { .. } => None,
+            Self::SystemSingleUser(user) => Some(user.as_str()),
+            Self::SystemMultiUser {
+                check_user,
+                allow_users,
+                ..
+            } => check_user
+                .as_deref()
+                .or_else(|| allow_users.first().map(String::as_str)),
+        }
+    }
+
+    fn scratch_path(
+        &self,
+        scratch_root: &str,
+        task_id: TaskId,
+        owner: Option<&str>,
+    ) -> std::path::PathBuf {
+        match self {
+            Self::SystemMultiUser { .. } => std::path::Path::new(scratch_root)
+                .join(owner.unwrap_or("unknown"))
+                .join(task_id.to_string()),
+            _ => std::path::Path::new(scratch_root).join(task_id.to_string()),
+        }
+    }
+
+    fn resolve_task_user(&self, owner: Option<&str>) -> Result<Option<String>> {
+        match self {
+            Self::UserManager { current_user } => {
+                if let Some(owner) = owner
+                    && let Some(current) = current_user.as_deref()
+                {
+                    anyhow::ensure!(
+                        owner == current,
+                        "user-mode node only accepts tasks for {current}, got {owner}"
+                    );
+                }
+                Ok(None)
+            }
+            Self::SystemSingleUser(user) => {
+                if let Some(owner) = owner {
+                    anyhow::ensure!(
+                        owner == user,
+                        "node only accepts tasks for {user}, got {owner}"
+                    );
+                }
+                Ok(Some(user.clone()))
+            }
+            Self::SystemMultiUser {
+                allow_users,
+                allow_group,
+                ..
+            } => {
+                let owner = owner.context("multi-user node requires a task owner")?;
+                tri::model::validate_username(owner)?;
+                verify_non_root_account(owner)?;
+                let in_users = allow_users.iter().any(|allowed| allowed == owner);
+                let in_group = match allow_group.as_deref() {
+                    Some(group) => user_in_group(owner, group)?,
+                    None => false,
+                };
+                anyhow::ensure!(
+                    in_users || in_group,
+                    "user {owner:?} is not authorized on this compute node"
+                );
+                Ok(Some(owner.to_owned()))
+            }
+        }
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        match self {
+            Self::UserManager { current_user } => current_user
+                .as_ref()
+                .map(|user| vec![format!("task_user:{user}")])
+                .unwrap_or_default(),
+            Self::SystemSingleUser(user) => vec![format!("task_user:{user}")],
+            Self::SystemMultiUser {
+                allow_users,
+                allow_group,
+                ..
+            } => {
+                let mut caps = vec!["multi_user".to_owned()];
+                for user in allow_users {
+                    caps.push(format!("allow_user:{user}"));
+                }
+                if let Some(group) = allow_group {
+                    caps.push(format!("allow_group:{group}"));
+                }
+                caps
+            }
+        }
+    }
+}
+
+static EXECUTION_MODE: OnceLock<ExecutionMode> = OnceLock::new();
+
+fn execution_mode() -> &'static ExecutionMode {
+    EXECUTION_MODE
+        .get()
+        .expect("execution mode not initialized")
+}
+
+fn verify_non_root_account(user: &str) -> Result<()> {
+    let output = std::process::Command::new("id")
+        .args(["-u", "--", user])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() != "0",
+        "account {user:?} must name an existing non-root user"
+    );
+    Ok(())
+}
+
+fn user_in_group(user: &str, group: &str) -> Result<bool> {
+    let output = std::process::Command::new("id")
+        .args(["-Gn", "--", user])
+        .output()?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|g| g == group))
 }
 
 fn systemctl_command() -> Command {
     let mut command = Command::new("systemctl");
-    if task_user().is_none() {
+    if !execution_mode().is_system_manager() {
         command.arg("--user");
     }
     command
 }
 
-fn create_directory(path: &std::path::Path) -> Result<()> {
-    if let Some(user) = task_user() {
+fn create_directory_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
+    if let Some(user) = user {
         let status = std::process::Command::new("runuser")
             .args(["-u", user, "--", "mkdir", "-p", "--"])
             .arg(path)
             .status()?;
         anyhow::ensure!(
             status.success(),
-            "task account cannot create {}",
+            "task account {user} cannot create {}",
             path.display()
         );
     } else {
@@ -68,17 +217,44 @@ fn create_directory(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_scratch(path: &std::path::Path) -> Result<()> {
-    if let Some(user) = task_user() {
+fn ensure_multi_user_scratch_owner_dir(scratch_root: &str, owner: &str) -> Result<()> {
+    let owner_dir = std::path::Path::new(scratch_root).join(owner);
+    let group_output = std::process::Command::new("id")
+        .args(["-gn", "--", owner])
+        .output()?;
+    anyhow::ensure!(
+        group_output.status.success(),
+        "could not resolve primary group for {owner}"
+    );
+    let group = String::from_utf8_lossy(&group_output.stdout)
+        .trim()
+        .to_owned();
+    let status = std::process::Command::new("install")
+        .args(["-d", "-m", "0700", "-o", owner, "-g", &group, "--"])
+        .arg(&owner_dir)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "could not prepare private scratch directory {}",
+        owner_dir.display()
+    );
+    Ok(())
+}
+
+fn remove_scratch_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
+    if let Some(user) = user {
         let status = std::process::Command::new("runuser")
             .args(["-u", user, "--", "rm", "-rf", "--"])
             .arg(path)
             .status()?;
         anyhow::ensure!(
             status.success(),
-            "task account cannot remove {}",
+            "task account {user} cannot remove {}",
             path.display()
         );
+    } else if execution_mode().is_system_manager() {
+        // Never remove user-associated paths directly as root if no valid task user was resolved.
+        return Ok(());
     } else if let Err(error) = std::fs::remove_dir_all(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -87,14 +263,28 @@ fn remove_scratch(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn current_process_username() -> Option<String> {
+    let output = std::process::Command::new("id")
+        .args(["-un"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 struct LocalTask {
     task_id: TaskId,
+    run_user: Option<String>,
     unit: String,
     lease_id: Option<String>,
     attempt: u32,
     timeout_seconds: Option<u64>,
     scratch: std::path::PathBuf,
     completion: Option<TaskCompletion>,
+    pending_stop: Option<TaskCompletion>,
     enforcement_failure: Option<String>,
     pending_verification: Option<tri::model::Task>,
 }
@@ -198,29 +388,78 @@ async fn main() -> Result<()> {
     }
     init_logging();
     let args = Args::parse();
-    if let Some(user) = &args.task_user {
+    let allow_users: Vec<String> = args
+        .allow_users
+        .into_iter()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let allow_group = args
+        .allow_group
+        .map(|g| g.trim().to_owned())
+        .filter(|g| !g.is_empty());
+    let check_user = args
+        .check_user
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty());
+
+    let mode = if let Some(user) = args.task_user {
         anyhow::ensure!(
             unsafe { libc::geteuid() } == 0,
             "--task-user requires a root-owned system service"
         );
-        let output = std::process::Command::new("id")
-            .args(["-u", "--", user])
-            .output()?;
+        verify_non_root_account(&user)?;
+        ExecutionMode::SystemSingleUser(user)
+    } else if !allow_users.is_empty() || allow_group.is_some() {
         anyhow::ensure!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() != "0",
-            "--task-user must name an existing non-root account"
+            unsafe { libc::geteuid() } == 0,
+            "--allow-users and --allow-group require a root-owned system service"
         );
+        for user in &allow_users {
+            tri::model::validate_username(user)?;
+            verify_non_root_account(user)?;
+        }
+        if let Some(user) = &check_user {
+            tri::model::validate_username(user)?;
+            verify_non_root_account(user)?;
+        }
+        ExecutionMode::SystemMultiUser {
+            allow_users,
+            allow_group,
+            check_user,
+        }
     } else {
         anyhow::ensure!(
             unsafe { libc::geteuid() } != 0,
-            "root clients must set --task-user to a non-root account"
+            "root clients must set --task-user, --allow-users, or --allow-group"
         );
-    }
-    TASK_USER
-        .set(args.task_user.clone())
+        ExecutionMode::UserManager {
+            current_user: current_process_username(),
+        }
+    };
+    EXECUTION_MODE
+        .set(mode)
         .expect("execution mode already initialized");
     if !args.check {
-        create_directory(std::path::Path::new(&args.scratch))?;
+        match execution_mode() {
+            ExecutionMode::SystemMultiUser { .. } => {
+                std::fs::create_dir_all(&args.scratch)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &args.scratch,
+                        std::fs::Permissions::from_mode(0o755),
+                    );
+                }
+            }
+            ExecutionMode::SystemSingleUser(user) => {
+                create_directory_as(std::path::Path::new(&args.scratch), Some(user))?;
+            }
+            ExecutionMode::UserManager { .. } => {
+                create_directory_as(std::path::Path::new(&args.scratch), None)?;
+            }
+        }
     }
     let gpu_devices = if args.gpu_devices.is_empty() {
         (0..args.gpus)
@@ -273,7 +512,20 @@ async fn main() -> Result<()> {
     loop {
         for local in running.values_mut() {
             if local.completion.is_none() {
-                if let Some(reason) = &local.enforcement_failure {
+                if local.pending_stop.is_some() {
+                    match stop_task_unit(&local.unit).await {
+                        Ok(()) => {
+                            local.completion = local.pending_stop.take();
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                task = local.task_id,
+                                %error,
+                                "task stop not confirmed; retaining allocation"
+                            );
+                        }
+                    }
+                } else if let Some(reason) = &local.enforcement_failure {
                     match stop_task_unit(&local.unit).await {
                         Ok(()) => {
                             local.completion = Some(TaskCompletion {
@@ -288,23 +540,44 @@ async fn main() -> Result<()> {
                     }
                 } else {
                     match poll_task(&local.unit, local.timeout_seconds).await {
-                        Ok(completion) => {
-                            if completion.is_some()
-                                && let Err(error) = stop_task_unit(&local.unit).await
-                            {
-                                tracing::warn!(task=local.task_id, %error, "task stop not confirmed; retaining allocation");
-                                continue;
-                            }
-                            local.completion = completion;
-                            if local.completion.is_none()
-                                && let Some(task) = local.pending_verification.take()
-                                && let Err(error) = verify_adopted_unit(&local.unit, &task).await
-                            {
-                                local.enforcement_failure = Some(format!(
-                                    "resource enforcement failed during reconciliation: {error:#}"
-                                ));
+                        Ok(PollOutcome::Finished(completion)) => {
+                            match stop_task_unit(&local.unit).await {
+                                Ok(()) => {
+                                    local.completion = Some(completion);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        task = local.task_id,
+                                        %error,
+                                        "task stop not confirmed; retaining allocation"
+                                    );
+                                    local.pending_stop = Some(completion);
+                                }
                             }
                         }
+                        Ok(PollOutcome::Running) => {
+                            if let Some(task) = local.pending_verification.as_ref() {
+                                match verify_adopted_unit(&local.unit, task).await {
+                                    VerifyOutcome::Verified => {
+                                        local.pending_verification = None;
+                                    }
+                                    VerifyOutcome::Retry(error) => {
+                                        tracing::warn!(
+                                            task = local.task_id,
+                                            %error,
+                                            "adopted task verification failed transiently; retrying"
+                                        );
+                                    }
+                                    VerifyOutcome::Violation(error) => {
+                                        local.pending_verification = None;
+                                        local.enforcement_failure = Some(format!(
+                                            "resource enforcement failed during reconciliation: {error:#}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(PollOutcome::Transitioning) => {}
                         Err(error) => {
                             tracing::warn!(task = local.task_id, %error, "task inspection failed; retaining allocation and retrying")
                         }
@@ -341,7 +614,7 @@ async fn main() -> Result<()> {
         for id in acknowledged {
             if let Some(local) = running.remove(&id) {
                 heartbeats.forget(id);
-                if let Err(error) = remove_scratch(&local.scratch) {
+                if let Err(error) = remove_scratch_as(&local.scratch, local.run_user.as_deref()) {
                     tracing::warn!(task = id, %error, "failed to remove task scratch directory");
                 }
                 cleanup_task_unit(&local.unit).await;
@@ -378,6 +651,7 @@ async fn main() -> Result<()> {
         for id in cancel {
             if let Some(local) = running.get_mut(&id)
                 && local.completion.is_none()
+                && local.pending_stop.is_none()
             {
                 match stop_task_unit(&local.unit).await {
                     Ok(()) => {
@@ -421,14 +695,24 @@ async fn main() -> Result<()> {
                 }
                 Err(error) => {
                     let task = &assignment.task;
+                    let run_user = execution_mode()
+                        .resolve_task_user(task.owner.as_deref())
+                        .ok()
+                        .flatten();
                     let local = LocalTask {
                         task_id: task.id,
+                        run_user,
                         unit: format!("tri-task-{}-{}", task.id, task.attempt),
                         lease_id: task.lease_id.clone(),
                         attempt: task.attempt,
                         timeout_seconds: task.spec.timeout_seconds,
-                        scratch: std::path::Path::new(&args.scratch).join(task.id.to_string()),
+                        scratch: execution_mode().scratch_path(
+                            &args.scratch,
+                            task.id,
+                            task.owner.as_deref(),
+                        ),
                         completion: None,
+                        pending_stop: None,
                         enforcement_failure: Some(format!("task startup failed: {error:#}")),
                         pending_verification: None,
                     };
@@ -442,8 +726,9 @@ async fn main() -> Result<()> {
 }
 
 fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
-    let mut capabilities = Vec::new();
-    let cgroup_controllers = (if task_user().is_some() {
+    let mut capabilities = execution_mode().capabilities();
+    let is_system = execution_mode().is_system_manager();
+    let cgroup_controllers = (if is_system {
         Ok(std::path::PathBuf::from("/sys/fs/cgroup"))
     } else {
         tri::resources::user_manager_cgroup()
@@ -464,7 +749,7 @@ fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
         }
     }
     let mut manager = std::process::Command::new("systemctl");
-    if task_user().is_none() {
+    if !is_system {
         manager.arg("--user");
     }
     if manager
@@ -473,7 +758,7 @@ fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
         .is_ok_and(|output| output.status.success())
     {
         capabilities.push(
-            if task_user().is_some() {
+            if is_system {
                 "systemd_system"
             } else {
                 "systemd_user"
@@ -499,6 +784,14 @@ fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
 
 /// No tri-task prefix: this diagnostic must not be reconciled as queue work.
 fn check_resource_enforcement(gpu_devices: &[String]) -> Result<()> {
+    let is_system = execution_mode().is_system_manager();
+    let probe_user = execution_mode().probe_user();
+    if is_system {
+        anyhow::ensure!(
+            probe_user.is_some(),
+            "multi-user resource check requires --check-user or --allow-users"
+        );
+    }
     let status = std::fs::read_to_string("/proc/self/status")?;
     let cpus = status
         .lines()
@@ -523,7 +816,7 @@ fn check_resource_enforcement(gpu_devices: &[String]) -> Result<()> {
         tri::now_seconds()
     );
     let mut probe = std::process::Command::new("systemd-run");
-    if let Some(user) = task_user() {
+    if let Some(user) = probe_user {
         probe.args(["--property", &format!("User={user}")]);
     } else {
         probe.arg("--user");
@@ -560,26 +853,34 @@ fn check_resource_enforcement(gpu_devices: &[String]) -> Result<()> {
     // Passing pipe descriptors from a service into PID 1 can be rejected by
     // SELinux. Use journal output, as normal task units do, and retrieve it on
     // failure so the guard's diagnostic is still visible to --check callers.
+    let journal_hint = if is_system {
+        format!("journalctl -u {unit}.service -n 30 --no-pager")
+    } else {
+        format!("journalctl --user -u {unit}.service -n 30 --no-pager")
+    };
     let journal = if !output.status.success() {
-        std::process::Command::new("journalctl")
-            .args([
-                "-u",
-                &format!("{unit}.service"),
-                "-n",
-                "30",
-                "--no-pager",
-                "-o",
-                "cat",
-            ])
-            .output()
-            .map(|result| String::from_utf8_lossy(&result.stdout).into_owned())
-            .unwrap_or_default()
+        let mut cmd = std::process::Command::new("journalctl");
+        if !is_system {
+            cmd.arg("--user");
+        }
+        cmd.args([
+            "-u",
+            &format!("{unit}.service"),
+            "-n",
+            "30",
+            "--no-pager",
+            "-o",
+            "cat",
+        ])
+        .output()
+        .map(|result| String::from_utf8_lossy(&result.stdout).into_owned())
+        .unwrap_or_default()
     } else {
         String::new()
     };
     anyhow::ensure!(
         output.status.success(),
-        "resource enforcement probe failed ({}, unit {unit}.service): {}\n{}\nSee: journalctl -u {unit}.service -n 30 --no-pager",
+        "resource enforcement probe failed ({}, unit {unit}.service): {}\n{}\nSee: {journal_hint}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim(),
         journal.trim()
@@ -594,29 +895,25 @@ async fn spawn_task(
     scratch_root: &str,
     gpu_devices: &[String],
 ) -> Result<Option<LocalTask>> {
-    if task.spec.command.is_empty() {
-        let _ = client::tcp(&Request::Complete {
-            result: TaskResult {
-                id: task.id,
-                state: TaskState::Fail,
-                exit_code: None,
-                error: Some("empty command".into()),
-                attempt: task.attempt,
-                lease_id: task.lease_id.clone(),
-            },
-        })
-        .await;
-        return Ok(None);
+    anyhow::ensure!(!task.spec.command.is_empty(), "empty command");
+    let run_user = execution_mode().resolve_task_user(task.owner.as_deref())?;
+    let scratch = execution_mode().scratch_path(scratch_root, task.id, task.owner.as_deref());
+    if matches!(execution_mode(), ExecutionMode::SystemMultiUser { .. })
+        && let Some(owner) = run_user.as_deref()
+    {
+        ensure_multi_user_scratch_owner_dir(scratch_root, owner)?;
     }
-    let scratch = std::path::Path::new(scratch_root).join(task.id.to_string());
-    create_directory(&scratch)?;
-    if let Some(parent) = std::path::Path::new(&task.stdout_path).parent() {
-        create_directory(parent)?;
+    create_directory_as(&scratch, run_user.as_deref())?;
+    if let Some(parent) = std::path::Path::new(&task.stdout_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_directory_as(parent, run_user.as_deref())?;
     }
     if task.stderr_path != task.stdout_path
         && let Some(parent) = std::path::Path::new(&task.stderr_path).parent()
+        && !parent.as_os_str().is_empty()
     {
-        create_directory(parent)?;
+        create_directory_as(parent, run_user.as_deref())?;
     }
     let workdir = if task.spec.scratch_cwd {
         scratch.clone()
@@ -627,7 +924,7 @@ async fn spawn_task(
     };
     let unit = format!("tri-task-{}-{}", task.id, task.attempt);
     let mut command = Command::new("systemd-run");
-    if let Some(user) = task_user() {
+    if let Some(user) = run_user.as_deref() {
         command.args(["--property", &format!("User={user}")]);
     } else {
         command.arg("--user");
@@ -644,13 +941,13 @@ async fn spawn_task(
     command.arg(&workdir);
     command.args([
         "--property",
-        &if task_user().is_some() {
+        &if run_user.is_some() {
             "StandardOutput=journal".to_owned()
         } else {
             format!("StandardOutput=append:{}", task.stdout_path)
         },
         "--property",
-        &if task_user().is_some() {
+        &if run_user.is_some() {
             "StandardError=journal".to_owned()
         } else {
             format!("StandardError=append:{}", task.stderr_path)
@@ -663,9 +960,10 @@ async fn spawn_task(
         "NoNewPrivileges=yes",
     ]);
     if task.spec.requested_mem_bytes > 0 {
+        let memory_max = tri::resources::aligned_memory_limit(task.spec.requested_mem_bytes);
         command.args([
             "--property",
-            &format!("MemoryMax={}", task.spec.requested_mem_bytes),
+            &format!("MemoryMax={memory_max}"),
             "--property",
             "MemorySwapMax=0",
         ]);
@@ -709,8 +1007,8 @@ async fn spawn_task(
         gpu_devices: gpu_devices.to_vec(),
         assigned_gpus: gpus.to_owned(),
         environment: task.spec.env.clone(),
-        stdout_path: task_user().map(|_| task.stdout_path.clone()),
-        stderr_path: task_user().map(|_| task.stderr_path.clone()),
+        stdout_path: run_user.as_ref().map(|_| task.stdout_path.clone()),
+        stderr_path: run_user.as_ref().map(|_| task.stderr_path.clone()),
     };
     anyhow::ensure!(
         tri::resources::parse_set(cpus)?.len() == task.spec.requested_cpu as usize,
@@ -739,12 +1037,14 @@ async fn spawn_task(
     );
     Ok(Some(LocalTask {
         task_id: task.id,
+        run_user,
         unit,
         lease_id: task.lease_id.clone(),
         attempt: task.attempt,
         timeout_seconds: task.spec.timeout_seconds,
         scratch,
         completion: None,
+        pending_stop: None,
         enforcement_failure: None,
         pending_verification: None,
     }))
@@ -790,45 +1090,92 @@ async fn reconcile_units(
     Ok(())
 }
 
-async fn verify_adopted_unit(unit: &str, task: &tri::model::Task) -> Result<()> {
-    let output = systemctl_command()
-        .args([
-            "show",
-            &format!("{unit}.service"),
-            "-p",
-            "ControlGroup",
-            "-p",
-            "ExecStart",
-        ])
-        .output()
-        .await?;
-    anyhow::ensure!(output.status.success(), "cannot inspect adopted task");
-    let text = String::from_utf8(output.stdout)?;
+enum VerifyOutcome {
+    Verified,
+    Retry(anyhow::Error),
+    Violation(anyhow::Error),
+}
+
+enum PollOutcome {
+    Running,
+    Transitioning,
+    Finished(TaskCompletion),
+}
+
+async fn verify_adopted_unit(unit: &str, task: &tri::model::Task) -> VerifyOutcome {
+    let output = match timeout(
+        Duration::from_secs(5),
+        systemctl_command()
+            .kill_on_drop(true)
+            .args([
+                "show",
+                &format!("{unit}.service"),
+                "-p",
+                "ControlGroup",
+                "-p",
+                "ExecStart",
+            ])
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return VerifyOutcome::Retry(error.into()),
+        Err(_) => {
+            return VerifyOutcome::Retry(anyhow::anyhow!(
+                "timed out inspecting adopted task {unit}"
+            ));
+        }
+    };
+    if !output.status.success() {
+        return VerifyOutcome::Retry(anyhow::anyhow!(
+            "cannot inspect adopted task {unit}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = match String::from_utf8(output.stdout) {
+        Ok(text) => text,
+        Err(error) => return VerifyOutcome::Retry(error.into()),
+    };
     let fields: HashMap<_, _> = text
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    let executable = std::env::current_exe()?;
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => return VerifyOutcome::Retry(error.into()),
+    };
     let prefix = format!("argv[]={}", executable.display());
-    anyhow::ensure!(
-        fields
-            .get("ExecStart")
-            .is_some_and(|value| value.contains(&format!("{prefix} __run-task "))),
-        "legacy task has no resource verification guard; drain tasks before upgrading"
-    );
-    let path = tri::resources::cgroup_path(
-        std::path::Path::new("/sys/fs/cgroup"),
-        fields
-            .get("ControlGroup")
-            .context("task cgroup is missing")?,
-    )?;
-    tri::resources::verify_cgroup(
+    if !fields
+        .get("ExecStart")
+        .is_some_and(|value| value.contains(&format!("{prefix} __run-task ")))
+    {
+        return VerifyOutcome::Violation(anyhow::anyhow!(
+            "legacy task has no resource verification guard; drain tasks before upgrading"
+        ));
+    }
+    let control_group = fields
+        .get("ControlGroup")
+        .copied()
+        .unwrap_or_default()
+        .trim();
+    if control_group.is_empty() {
+        return VerifyOutcome::Retry(anyhow::anyhow!(
+            "adopted task {unit} has no active cgroup yet or already exited"
+        ));
+    }
+    let path =
+        match tri::resources::cgroup_path(std::path::Path::new("/sys/fs/cgroup"), control_group) {
+            Ok(path) => path,
+            Err(error) => return VerifyOutcome::Violation(error),
+        };
+    let Some(cpus) = task.assigned_cpus.clone() else {
+        return VerifyOutcome::Violation(anyhow::anyhow!("task has no CPU assignment"));
+    };
+    match tri::resources::verify_cgroup(
         &path,
         &tri::resources::Limits {
-            cpus: task
-                .assigned_cpus
-                .clone()
-                .context("task has no CPU assignment")?,
+            cpus,
             memory_bytes: task.spec.requested_mem_bytes,
             gpu_devices: vec![],
             assigned_gpus: task.assigned_gpus.clone().unwrap_or_default(),
@@ -836,7 +1183,10 @@ async fn verify_adopted_unit(unit: &str, task: &tri::model::Task) -> Result<()> 
             stdout_path: None,
             stderr_path: None,
         },
-    )
+    ) {
+        Ok(()) => VerifyOutcome::Verified,
+        Err(error) => VerifyOutcome::Violation(error),
+    }
 }
 
 async fn list_task_units() -> Result<(Vec<ObservedUnit>, Vec<String>)> {
@@ -883,15 +1233,21 @@ fn parse_task_unit(unit: &str) -> Option<(TaskId, u32)> {
 }
 
 fn local_task_from_task(task: &tri::model::Task, unit: String, scratch_root: &str) -> LocalTask {
-    let scratch = std::path::Path::new(scratch_root).join(task.id.to_string());
+    let run_user = execution_mode()
+        .resolve_task_user(task.owner.as_deref())
+        .ok()
+        .flatten();
+    let scratch = execution_mode().scratch_path(scratch_root, task.id, task.owner.as_deref());
     LocalTask {
         task_id: task.id,
+        run_user,
         unit,
         lease_id: task.lease_id.clone(),
         attempt: task.attempt,
         timeout_seconds: task.spec.timeout_seconds,
         scratch,
         completion: None,
+        pending_stop: None,
         enforcement_failure: None,
         pending_verification: Some(task.clone()),
     }
@@ -921,7 +1277,7 @@ fn standard_device_paths() -> [&'static str; 5] {
     ]
 }
 
-async fn poll_task(unit: &str, timeout_seconds: Option<u64>) -> Result<Option<TaskCompletion>> {
+async fn poll_task(unit: &str, timeout_seconds: Option<u64>) -> Result<PollOutcome> {
     let unit = format!("{unit}.service");
     let output = timeout(
         Duration::from_secs(5),
@@ -954,7 +1310,7 @@ async fn poll_task(unit: &str, timeout_seconds: Option<u64>) -> Result<Option<Ta
         .filter_map(|line| line.split_once('='))
         .collect::<HashMap<_, _>>();
     if fields.get("LoadState") == Some(&"not-found") {
-        return Ok(Some(TaskCompletion {
+        return Ok(PollOutcome::Finished(TaskCompletion {
             state: TaskState::Fail,
             exit_code: None,
             error: Some(format!(
@@ -969,30 +1325,32 @@ async fn poll_task(unit: &str, timeout_seconds: Option<u64>) -> Result<Option<Ta
     );
     let active = fields.get("ActiveState").copied().unwrap_or_default();
     let sub = fields.get("SubState").copied().unwrap_or_default();
-    if active == "activating" || active == "deactivating" || (active == "active" && sub != "exited")
-    {
-        return Ok(None);
+    if active == "activating" || active == "deactivating" {
+        return Ok(PollOutcome::Transitioning);
+    }
+    if active == "active" && sub != "exited" {
+        return Ok(PollOutcome::Running);
     }
     let result = fields.get("Result").copied().unwrap_or_default();
     let status = fields
         .get("ExecMainStatus")
         .and_then(|value| value.parse::<i32>().ok());
     if status == Some(tri::resources::ENFORCEMENT_EXIT_CODE) && result == "exit-code" {
-        return Ok(Some(TaskCompletion {
+        return Ok(PollOutcome::Finished(TaskCompletion {
             state: TaskState::Fail,
             exit_code: status,
             error: Some("resource enforcement verification failed; see task stderr".into()),
         }));
     }
     if result == "oom-kill" {
-        return Ok(Some(TaskCompletion {
+        return Ok(PollOutcome::Finished(TaskCompletion {
             state: TaskState::Fail,
             exit_code: None,
             error: Some("memory limit exceeded (MemoryMax)".into()),
         }));
     }
     if result == "timeout" {
-        return Ok(Some(TaskCompletion {
+        return Ok(PollOutcome::Finished(TaskCompletion {
             state: TaskState::TimedOut,
             exit_code: status,
             error: Some(format!(
@@ -1002,7 +1360,7 @@ async fn poll_task(unit: &str, timeout_seconds: Option<u64>) -> Result<Option<Ta
         }));
     }
     let success = result == "success" && status == Some(0);
-    Ok(Some(TaskCompletion {
+    Ok(PollOutcome::Finished(TaskCompletion {
         state: if success {
             TaskState::Done
         } else {
@@ -1026,11 +1384,16 @@ async fn stop_task_unit(unit: &str) -> Result<()> {
         "refusing to stop a non-task unit"
     );
     let unit = format!("{unit}.service");
-    let status = systemctl_command()
-        .args(["stop", &unit])
-        .status()
-        .await
-        .with_context(|| format!("stopping task service {unit}"))?;
+    let status = timeout(
+        Duration::from_secs(10),
+        systemctl_command()
+            .kill_on_drop(true)
+            .args(["stop", &unit])
+            .status(),
+    )
+    .await
+    .with_context(|| format!("stopping task service {unit} timed out"))?
+    .with_context(|| format!("stopping task service {unit}"))?;
     if !status.success() {
         let missing = timeout(
             Duration::from_secs(5),
@@ -1073,5 +1436,46 @@ mod tests {
     fn expands_gpu_ranges() {
         assert_eq!(parse_resource_set("0-1,3"), vec![0, 1, 3]);
         assert!(parse_resource_set("").is_empty());
+    }
+
+    #[test]
+    fn execution_mode_isolates_multi_user_scratch_and_capabilities() {
+        let single = ExecutionMode::SystemSingleUser("alice".into());
+        assert_eq!(single.capabilities(), vec!["task_user:alice"]);
+        assert_eq!(
+            single.scratch_path("/scratch", 42, Some("alice")),
+            std::path::PathBuf::from("/scratch/42")
+        );
+        assert!(single.resolve_task_user(Some("bob")).is_err());
+
+        let multi = ExecutionMode::SystemMultiUser {
+            allow_users: vec!["alice".into(), "bob".into()],
+            allow_group: Some("tri-users".into()),
+            check_user: Some("alice".into()),
+        };
+        assert_eq!(
+            multi.capabilities(),
+            vec![
+                "multi_user",
+                "allow_user:alice",
+                "allow_user:bob",
+                "allow_group:tri-users"
+            ]
+        );
+        assert_eq!(
+            multi.scratch_path("/scratch", 42, Some("alice")),
+            std::path::PathBuf::from("/scratch/alice/42")
+        );
+        assert_eq!(multi.probe_user(), Some("alice"));
+        assert!(multi.resolve_task_user(None).is_err());
+        assert!(multi.resolve_task_user(Some("root")).is_err());
+
+        let user_mode = ExecutionMode::UserManager {
+            current_user: Some("alice".into()),
+        };
+        assert_eq!(user_mode.capabilities(), vec!["task_user:alice"]);
+        assert!(user_mode.resolve_task_user(Some("alice")).is_ok());
+        assert!(user_mode.resolve_task_user(Some("bob")).is_err());
+        assert!(user_mode.resolve_task_user(None).is_ok());
     }
 }

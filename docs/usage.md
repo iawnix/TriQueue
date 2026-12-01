@@ -94,6 +94,7 @@ same absolute path as on the submitting machine.
 | `tri_timeout` | `--timeout` |
 | `tri_output` | `-o`, `--output` |
 | `tri_error` | `-e`, `--error` |
+| `tri_mail_type` | `--mail-type` |
 
 Command-line options override header declarations. `tri_gpus`,
 `tri_scratch_cwd`, `tri_out`, and `tri_err` are accepted header aliases.
@@ -178,8 +179,11 @@ execution records and transitions.
 
 ```bash
 tri_ls
+tri_ls --mine
+tri_ls --user alice
 tri_ls --state run
 tri_stat "$job_id"
+tri_stat --mine
 tri_del "$job_id"
 tri_node --check
 tri_top
@@ -187,8 +191,38 @@ tri_top
 
 The `TIME` column in `tri_ls` shows elapsed runtime as `HH:MM:SS`, or
 `D-HH:MM:SS` for jobs lasting more than a day. Tasks that have not started show
-`--`. In `tri_top`, use `j`/`k` or arrow keys to select a task, `c` to request
-cancellation, `r` to refresh, and `q` or Escape to quit.
+`--`. In `tri_top`, use `j`/`k` or arrow keys to select a task, `m` to toggle
+between all users and only your own tasks, `c` to request cancellation, `r` to
+refresh, and `q` or Escape to quit.
+
+## Multi-user accounts and email notifications
+
+On multi-user hosts, CLI commands authenticate automatically over the local
+`tri-server` Unix socket using Linux kernel peer credentials (`SO_PEERCRED`).
+Administrators manage registered users with `tri_user`:
+
+```bash
+tri_user add alice --email alice@example.com --mail-type end,fail
+tri_user list
+tri_user set-role alice admin
+tri_user disable bob
+tri_user test-mail
+```
+
+Any registered user can inspect and update their own email and default
+notification events:
+
+```bash
+tri_user me
+tri_user set-email alice@example.com
+tri_user set-mail-type end,fail
+tri_sub --mail-type all -- python3 train.py
+```
+
+Supported notification events are `begin`, `end`, `fail`, `cancel`, `all`, and
+`none`. Regular users can view all queued jobs (other users' environment
+variables are hidden), filter with `--mine` or `--user`, and cancel only their
+own tasks.
 
 Cancellation of a running task is asynchronous. Check `cancel_confirmed` before
 assuming it has stopped; see [cancellation semantics](reference.md#cancellation-and-resource-reservations).

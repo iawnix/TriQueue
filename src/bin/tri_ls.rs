@@ -9,6 +9,12 @@ use tri::protocol::{Request, Response};
 struct Args {
     #[arg(long)]
     state: Option<String>,
+    /// Show only tasks submitted by the current user.
+    #[arg(long, conflicts_with = "user")]
+    mine: bool,
+    /// Show only tasks submitted by USERNAME.
+    #[arg(long, value_name = "USERNAME")]
+    user: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -16,7 +22,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let response = match client::local(&Request::List { state: args.state }).await {
+    let response = match client::local(&Request::List {
+        state: args.state,
+        owner: args.user,
+        mine: args.mine,
+    })
+    .await
+    {
         Ok(response) => response,
         Err(error) if args.json => output::json_error(&error),
         Err(error) => return Err(error),

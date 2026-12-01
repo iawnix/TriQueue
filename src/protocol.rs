@@ -1,7 +1,9 @@
-use crate::model::{NodeHeartbeat, NodeRegistration, ObservedUnit, TaskId, TaskResult, TaskSpec};
+use crate::model::{
+    NodeHeartbeat, NodeRegistration, ObservedUnit, TaskId, TaskResult, TaskSpec, UserRole,
+};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub fn capabilities() -> Vec<String> {
     [
@@ -17,6 +19,7 @@ pub fn capabilities() -> Vec<String> {
         "node_quarantine",
         "attempt_history",
         "fragmented_cpu_allocation",
+        "multi_user",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -38,6 +41,10 @@ pub enum Request {
     },
     List {
         state: Option<String>,
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        mine: bool,
     },
     Get {
         id: TaskId,
@@ -61,6 +68,41 @@ pub enum Request {
     Clean {
         #[serde(default)]
         older_than_seconds: Option<u64>,
+    },
+    UserWhoami,
+    UserUpdateSelf {
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        clear_email: bool,
+        #[serde(default)]
+        default_mail_events: Option<Vec<String>>,
+    },
+    UserList,
+    UserAdd {
+        username: String,
+        role: UserRole,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        default_mail_events: Vec<String>,
+    },
+    UserSetRole {
+        username: String,
+        role: UserRole,
+    },
+    UserSetEmail {
+        username: String,
+        #[serde(default)]
+        email: Option<String>,
+    },
+    UserSetEnabled {
+        username: String,
+        enabled: bool,
+    },
+    UserTestMail {
+        #[serde(default)]
+        recipient: Option<String>,
     },
     Register {
         node: NodeRegistration,
@@ -96,6 +138,8 @@ pub enum Response {
     Tasks(Vec<crate::model::Task>),
     History(crate::model::TaskHistory),
     Nodes(Vec<crate::model::NodeInfo>),
+    User(crate::model::UserInfo),
+    Users(Vec<crate::model::UserInfo>),
     Assignment(Option<crate::model::TaskAssignment>),
     Heartbeat {
         cancel: Vec<TaskId>,

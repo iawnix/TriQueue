@@ -15,6 +15,25 @@ struct Args {
     follow: bool,
 }
 
+fn drain_log(path: &str, offset: &mut u64, ignore_missing: bool) -> Result<()> {
+    match std::fs::File::open(path) {
+        Ok(mut file) => {
+            file.seek(SeekFrom::Start(*offset))?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            if !buf.is_empty() {
+                *offset += buf.len() as u64;
+                let mut out = std::io::stdout().lock();
+                out.write_all(&buf)?;
+                out.flush()?;
+            }
+            Ok(())
+        }
+        Err(error) if ignore_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -29,18 +48,7 @@ async fn main() -> Result<()> {
     };
     let mut offset = 0u64;
     loop {
-        match std::fs::File::open(&path) {
-            Ok(mut file) => {
-                file.seek(SeekFrom::Start(offset))?;
-                let mut buf = String::new();
-                file.read_to_string(&mut buf)?;
-                offset += buf.len() as u64;
-                print!("{buf}");
-                std::io::stdout().flush()?;
-            }
-            Err(error) if args.follow && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        drain_log(&path, &mut offset, args.follow)?;
         if !args.follow {
             break;
         }
@@ -59,6 +67,8 @@ async fn main() -> Result<()> {
                     | tri::model::TaskState::TimedOut
             )
         {
+            // Drain any bytes written between the previous read and task completion.
+            drain_log(&path, &mut offset, true)?;
             break;
         }
         sleep(Duration::from_millis(500)).await;

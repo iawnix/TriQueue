@@ -1,0 +1,24 @@
+[Unit]
+Description=TriQueue server (multi-user Unix socket + node TCP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+RuntimeDirectory=tri
+RuntimeDirectoryMode=0755
+StateDirectory=tri
+StateDirectoryMode=0700
+Environment=TRI_SOCKET=/run/tri/server.sock
+Environment=TRI_SOCKET_MODE=0666
+Environment=TRI_DATA_DIR=/var/lib/tri/data
+Environment=TRI_DB=/var/lib/tri/tri.db
+# Configure TRI_SERVER_ADDR, TRI_NODE_TOKEN, TRI_ADMINS, and optional TRI_SMTP_* in /etc/tri/server.env
+EnvironmentFile=/etc/tri/server.env
+ExecStart=/usr/local/bin/tri-server
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

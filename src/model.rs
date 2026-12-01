@@ -2,6 +2,156 @@ use serde::{Deserialize, Serialize};
 
 pub type TaskId = i64;
 
+pub const VALID_MAIL_EVENTS: [&str; 4] = ["begin", "end", "fail", "cancel"];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UserRole {
+    Admin,
+    User,
+}
+
+impl UserRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::User => "user",
+        }
+    }
+}
+
+impl std::fmt::Display for UserRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for UserRole {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "user" => Ok(Self::User),
+            other => anyhow::bail!("invalid role {other:?}; expected 'admin' or 'user'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserInfo {
+    pub username: String,
+    pub role: UserRole,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub default_mail_events: Vec<String>,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Notification {
+    pub id: i64,
+    pub dedup_key: String,
+    pub task_id: Option<TaskId>,
+    pub node_name: Option<String>,
+    pub event_kind: String,
+    pub recipient: String,
+    pub subject: String,
+    pub body: String,
+    pub status: String,
+    pub attempts: u32,
+    pub next_retry_at: u64,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub sent_at: Option<String>,
+}
+
+pub fn parse_mail_events(input: &str) -> anyhow::Result<Vec<String>> {
+    let mut selected = std::collections::BTreeSet::new();
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    for part in trimmed.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "none" => {
+                anyhow::ensure!(
+                    selected.is_empty(),
+                    "'none' cannot be combined with other mail events"
+                );
+                return Ok(Vec::new());
+            }
+            "all" => {
+                for event in VALID_MAIL_EVENTS {
+                    selected.insert(event);
+                }
+            }
+            "begin" => {
+                selected.insert("begin");
+            }
+            "end" => {
+                selected.insert("end");
+            }
+            "fail" => {
+                selected.insert("fail");
+            }
+            "cancel" => {
+                selected.insert("cancel");
+            }
+            other => anyhow::bail!(
+                "invalid mail event {other:?}; expected none, all, or a comma-separated list of begin,end,fail,cancel"
+            ),
+        }
+    }
+    Ok(VALID_MAIL_EVENTS
+        .into_iter()
+        .filter(|event| selected.contains(event))
+        .map(str::to_owned)
+        .collect())
+}
+
+pub fn normalize_mail_events(events: &[String]) -> anyhow::Result<Vec<String>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_mail_events(&events.join(","))
+}
+
+pub fn format_mail_events(events: &[String]) -> String {
+    if events.is_empty() {
+        "none".into()
+    } else {
+        events.join(",")
+    }
+}
+
+pub fn validate_username(username: &str) -> anyhow::Result<()> {
+    let trimmed = username.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && trimmed == username,
+        "username must not be empty or contain leading/trailing whitespace"
+    );
+    anyhow::ensure!(trimmed.len() <= 64, "username is too long");
+    anyhow::ensure!(
+        trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')),
+        "username contains invalid characters"
+    );
+    anyhow::ensure!(
+        trimmed != "root",
+        "root cannot be registered as a task user"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskState {
@@ -64,6 +214,9 @@ pub struct TaskSpec {
     pub depends_on: Vec<TaskId>,
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    /// None = inherit user default_mail_events; Some([]) = explicitly none; Some([...]) = explicit events.
+    #[serde(default)]
+    pub mail_events: Option<Vec<String>>,
 }
 
 fn default_max_attempts() -> u32 {
@@ -73,6 +226,8 @@ fn default_max_attempts() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: TaskId,
+    #[serde(default)]
+    pub owner: Option<String>,
     pub spec: TaskSpec,
     pub state: TaskState,
     pub node: Option<String>,
@@ -117,6 +272,16 @@ impl Task {
             TaskState::Run | TaskState::Unknown | TaskState::Cancel
         ) && self.lease_id.is_some()
             && self.finished_at.is_none()
+    }
+
+    /// Hide environment variables of other users' tasks from non-admin viewers.
+    pub fn redacted_for_viewer(&self, viewer: Option<&str>, is_admin: bool) -> Self {
+        if is_admin || (viewer.is_some() && self.owner.as_deref() == viewer) {
+            return self.clone();
+        }
+        let mut copy = self.clone();
+        copy.spec.env.clear();
+        copy
     }
 }
 

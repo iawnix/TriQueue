@@ -1,4 +1,7 @@
-use crate::model::{Task, TaskEvent, TaskHistory, TaskId, TaskResult, TaskSpec, TaskState};
+use crate::model::{
+    Notification, Task, TaskEvent, TaskHistory, TaskId, TaskResult, TaskSpec, TaskState, UserInfo,
+    UserRole, normalize_mail_events, parse_mail_events, validate_username,
+};
 use crate::{ensure_parent, now_string};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -52,7 +55,34 @@ impl Store {
                request_id TEXT PRIMARY KEY,
                fingerprint TEXT NOT NULL,
                task_id INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS users (
+               username TEXT PRIMARY KEY,
+               role TEXT NOT NULL CHECK(role IN ('admin', 'user')),
+               email TEXT,
+               default_mail_events TEXT NOT NULL DEFAULT '',
+               enabled INTEGER NOT NULL DEFAULT 1,
+               created_at TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS notifications (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               dedup_key TEXT NOT NULL UNIQUE,
+               task_id INTEGER,
+               node_name TEXT,
+               event_kind TEXT NOT NULL,
+               recipient TEXT NOT NULL,
+               subject TEXT NOT NULL,
+               body TEXT NOT NULL,
+               status TEXT NOT NULL DEFAULT 'pending',
+               attempts INTEGER NOT NULL DEFAULT 0,
+               next_retry_at INTEGER NOT NULL,
+               last_error TEXT,
+               created_at TEXT NOT NULL,
+               sent_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_notifications_pending
+               ON notifications(status, next_retry_at, id);",
         )?;
         let has_assigned_gpus: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name='assigned_gpus'",
@@ -70,6 +100,7 @@ impl Store {
             ("cancel_confirmed", "INTEGER NOT NULL DEFAULT 0"),
             ("completion_reason", "TEXT"),
             ("recovery_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ("owner", "TEXT"),
         ] {
             let exists: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name=?1",
@@ -88,23 +119,44 @@ impl Store {
              ON tasks(external_id) WHERE external_id IS NOT NULL",
             [],
         )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, id)",
+            [],
+        )?;
         install_history(&conn)?;
+        let data_dir = if data_dir.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(data_dir))
+                .unwrap_or_else(|_| data_dir.to_path_buf())
+        } else {
+            data_dir.to_path_buf()
+        };
         std::fs::create_dir_all(data_dir.join("tasks"))?;
         Ok(Self {
             conn: Mutex::new(conn),
-            data_dir: data_dir.to_path_buf(),
+            data_dir,
         })
     }
 
     pub fn submit(&self, spec: TaskSpec) -> Result<Task> {
-        Ok(self.submit_with_receipt(None, spec)?.0)
+        Ok(self.submit_with_receipt_for_owner(None, None, spec)?.0)
     }
 
     pub fn submit_with_receipt(
         &self,
         request_id: Option<&str>,
+        spec: TaskSpec,
+    ) -> Result<(Task, bool)> {
+        self.submit_with_receipt_for_owner(None, request_id, spec)
+    }
+
+    pub fn submit_with_receipt_for_owner(
+        &self,
+        owner: Option<&str>,
+        request_id: Option<&str>,
         mut spec: TaskSpec,
     ) -> Result<(Task, bool)> {
+        anyhow::ensure!(!spec.command.is_empty(), "command must not be empty");
         anyhow::ensure!(
             spec.requested_cpu > 0,
             "requested_cpu must be greater than zero"
@@ -116,6 +168,15 @@ impl Store {
             spec.max_attempts > 0,
             "max_attempts must be greater than zero"
         );
+        if let Some(cwd) = &spec.cwd {
+            anyhow::ensure!(Path::new(cwd).is_absolute(), "cwd must be an absolute path");
+        }
+        if let Some(owner) = owner {
+            validate_username(owner)?;
+        }
+        if let Some(events) = &spec.mail_events {
+            spec.mail_events = Some(normalize_mail_events(events)?);
+        }
         if let Some(request_id) = request_id {
             anyhow::ensure!(
                 !request_id.trim().is_empty(),
@@ -157,21 +218,31 @@ impl Store {
                 )
                 .optional()?
                 .context("submission receipt points to a missing task")?;
+            anyhow::ensure!(
+                task.owner.as_deref() == owner,
+                "request_id_reused: request_id belongs to a different user"
+            );
             tx.commit()?;
             return Ok((task, false));
         }
 
         if let Some(external_id) = &spec.external_id
-            && let Some((task_id, stored_fingerprint)) = tx
+            && let Some((task_id, stored_fingerprint, stored_owner)) = tx
                 .query_row(
-                    "SELECT id, spec_json FROM tasks WHERE external_id=?1",
+                    "SELECT id, spec_json, owner FROM tasks WHERE external_id=?1",
                     params![external_id],
-                    |row| Ok((row.get::<_, TaskId>(0)?, row.get::<_, String>(1)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, TaskId>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    },
                 )
                 .optional()?
         {
             anyhow::ensure!(
-                stored_fingerprint == fingerprint,
+                stored_fingerprint == fingerprint && stored_owner.as_deref() == owner,
                 "external_id_conflict: external_id belongs to a different submission"
             );
             if let Some(request_id) = request_id {
@@ -204,9 +275,9 @@ impl Store {
             );
         }
         tx.execute(
-            "INSERT INTO tasks (spec_json, state, created_at, stdout_path, stderr_path, external_id)
-             VALUES (?1, 'wait', ?2, '', '', ?3)",
-            params![fingerprint, created_at, spec.external_id],
+            "INSERT INTO tasks (spec_json, state, created_at, stdout_path, stderr_path, external_id, owner)
+             VALUES (?1, 'wait', ?2, '', '', ?3, ?4)",
+            params![fingerprint, created_at, spec.external_id, owner],
         )?;
         let id = tx.last_insert_rowid();
         let stdout = resolve_log_path(
@@ -245,18 +316,35 @@ impl Store {
     }
 
     pub fn list(&self, state: Option<&str>) -> Result<Vec<Task>> {
+        self.list_filtered(state, None)
+    }
+
+    pub fn list_filtered(&self, state: Option<&str>, owner: Option<&str>) -> Result<Vec<Task>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = if state.is_some() {
-            conn.prepare("SELECT * FROM tasks WHERE state=?1 ORDER BY id")?
-        } else {
-            conn.prepare("SELECT * FROM tasks ORDER BY id")?
+        let tasks = match (state, owner) {
+            (Some(state), Some(owner)) => {
+                let mut stmt =
+                    conn.prepare("SELECT * FROM tasks WHERE state=?1 AND owner=?2 ORDER BY id")?;
+                let rows = stmt.query_map(params![state, owner], row_to_task)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (Some(state), None) => {
+                let mut stmt = conn.prepare("SELECT * FROM tasks WHERE state=?1 ORDER BY id")?;
+                let rows = stmt.query_map(params![state], row_to_task)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (None, Some(owner)) => {
+                let mut stmt = conn.prepare("SELECT * FROM tasks WHERE owner=?1 ORDER BY id")?;
+                let rows = stmt.query_map(params![owner], row_to_task)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare("SELECT * FROM tasks ORDER BY id")?;
+                let rows = stmt.query_map([], row_to_task)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            }
         };
-        let rows = if let Some(state) = state {
-            stmt.query_map(params![state], row_to_task)?
-        } else {
-            stmt.query_map([], row_to_task)?
-        };
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(tasks)
     }
 
     pub fn get(&self, id: TaskId) -> Result<Option<Task>> {
@@ -324,6 +412,10 @@ impl Store {
     }
 
     pub fn complete(&self, result: &TaskResult) -> Result<Option<Task>> {
+        Ok(self.complete_with_changed(result)?.0)
+    }
+
+    pub fn complete_with_changed(&self, result: &TaskResult) -> Result<(Option<Task>, bool)> {
         anyhow::ensure!(
             matches!(
                 result.state,
@@ -332,7 +424,7 @@ impl Store {
             "completion must report a terminal execution state"
         );
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE tasks SET state=CASE WHEN state='cancel' THEN 'cancel' ELSE ?1 END,
                     finished_at=?2, exit_code=?3,
                     error=?4,
@@ -353,7 +445,7 @@ impl Store {
             ],
         )?;
         drop(conn);
-        self.get(result.id)
+        Ok((self.get(result.id)?, changed > 0))
     }
 
     pub fn clean(&self, older_than_seconds: Option<u64>) -> Result<usize> {
@@ -377,6 +469,20 @@ impl Store {
             "DELETE FROM submission_receipts WHERE task_id NOT IN (SELECT id FROM tasks)",
             [],
         )?;
+        if let Some(age) = older_than_seconds {
+            let cutoff = crate::now_seconds().saturating_sub(age).to_string();
+            tx.execute(
+                "DELETE FROM notifications
+                 WHERE status IN ('sent','failed')
+                   AND CAST(COALESCE(sent_at, created_at) AS INTEGER) < CAST(?1 AS INTEGER)",
+                params![cutoff],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM notifications WHERE status IN ('sent','failed')",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(removed)
     }
@@ -426,8 +532,16 @@ impl Store {
     }
 
     pub fn renew_lease(&self, id: TaskId, lease_id: &str) -> Result<bool> {
+        Ok(self.renew_lease_with_expired(id, lease_id)?.0)
+    }
+
+    pub fn renew_lease_with_expired(
+        &self,
+        id: TaskId,
+        lease_id: &str,
+    ) -> Result<(bool, Vec<Task>)> {
         // Reap first so even a heartbeat arriving between sweeps records the gap.
-        self.reap_expired(crate::now_seconds())?;
+        let expired = self.reap_expired(crate::now_seconds())?;
         let conn = self.conn.lock().expect("store mutex poisoned");
         let changed = conn.execute(
             "UPDATE tasks SET lease_expires_at=?1,
@@ -442,7 +556,7 @@ impl Store {
                 lease_id
             ],
         )?;
-        Ok(changed != 0)
+        Ok((changed != 0, expired))
     }
 
     pub fn reap_expired(&self, now: u64) -> Result<Vec<Task>> {
@@ -551,6 +665,326 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TaskHistory { attempts, events })
     }
+
+    pub fn has_users(&self) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let exists: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |row| row.get(0))?;
+        Ok(exists)
+    }
+
+    pub fn ensure_admins(&self, admins: &[String]) -> Result<()> {
+        if admins.is_empty() {
+            return Ok(());
+        }
+        let now = now_string();
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        for username in admins {
+            validate_username(username)?;
+            tx.execute(
+                "INSERT INTO users (username, role, email, default_mail_events, enabled, created_at, updated_at)
+                 VALUES (?1, 'admin', NULL, '', 1, ?2, ?2)
+                 ON CONFLICT(username) DO UPDATE SET role='admin', enabled=1, updated_at=?2",
+                params![username, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_user(&self, username: &str) -> Result<Option<UserInfo>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+                 FROM users WHERE username=?1",
+                params![username],
+                row_to_user,
+            )
+            .optional()?)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserInfo>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users ORDER BY username",
+        )?;
+        let rows = stmt.query_map([], row_to_user)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn add_user(
+        &self,
+        username: &str,
+        role: UserRole,
+        email: Option<&str>,
+        default_mail_events: &[String],
+    ) -> Result<UserInfo> {
+        validate_username(username)?;
+        let normalized_events = normalize_mail_events(default_mail_events)?.join(",");
+        let now = now_string();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE username=?1)",
+            params![username],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!exists, "user {username:?} already exists");
+        conn.execute(
+            "INSERT INTO users (username, role, email, default_mail_events, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            params![username, role.as_str(), email, normalized_events, now],
+        )?;
+        Ok(conn.query_row(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users WHERE username=?1",
+            params![username],
+            row_to_user,
+        )?)
+    }
+
+    pub fn set_user_role(&self, username: &str, role: UserRole) -> Result<UserInfo> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+                 FROM users WHERE username=?1",
+                params![username],
+                row_to_user,
+            )
+            .optional()?
+            .with_context(|| format!("user {username:?} does not exist"))?;
+        if existing.role == UserRole::Admin && existing.enabled && role != UserRole::Admin {
+            let other_admins: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1 AND username != ?1",
+                params![username],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                other_admins > 0,
+                "cannot demote the last enabled administrator"
+            );
+        }
+        tx.execute(
+            "UPDATE users SET role=?1, updated_at=?2 WHERE username=?3",
+            params![role.as_str(), now_string(), username],
+        )?;
+        let updated = tx.query_row(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users WHERE username=?1",
+            params![username],
+            row_to_user,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn set_user_enabled(&self, username: &str, enabled: bool) -> Result<UserInfo> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+                 FROM users WHERE username=?1",
+                params![username],
+                row_to_user,
+            )
+            .optional()?
+            .with_context(|| format!("user {username:?} does not exist"))?;
+        if existing.role == UserRole::Admin && existing.enabled && !enabled {
+            let other_admins: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1 AND username != ?1",
+                params![username],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                other_admins > 0,
+                "cannot disable the last enabled administrator"
+            );
+        }
+        tx.execute(
+            "UPDATE users SET enabled=?1, updated_at=?2 WHERE username=?3",
+            params![i64::from(enabled), now_string(), username],
+        )?;
+        let updated = tx.query_row(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users WHERE username=?1",
+            params![username],
+            row_to_user,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn set_user_email(&self, username: &str, email: Option<&str>) -> Result<UserInfo> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE users SET email=?1, updated_at=?2 WHERE username=?3",
+            params![email, now_string(), username],
+        )?;
+        anyhow::ensure!(changed > 0, "user {username:?} does not exist");
+        Ok(conn.query_row(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users WHERE username=?1",
+            params![username],
+            row_to_user,
+        )?)
+    }
+
+    pub fn update_user_self(
+        &self,
+        username: &str,
+        email: Option<&str>,
+        clear_email: bool,
+        default_mail_events: Option<&[String]>,
+    ) -> Result<UserInfo> {
+        let normalized_events = default_mail_events
+            .map(normalize_mail_events)
+            .transpose()?
+            .map(|events| events.join(","));
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+                 FROM users WHERE username=?1",
+                params![username],
+                row_to_user,
+            )
+            .optional()?
+            .with_context(|| format!("user {username:?} does not exist"))?;
+        let new_email = if clear_email {
+            None
+        } else if let Some(email) = email {
+            Some(email.to_owned())
+        } else {
+            existing.email
+        };
+        let new_events =
+            normalized_events.unwrap_or_else(|| existing.default_mail_events.join(","));
+        tx.execute(
+            "UPDATE users SET email=?1, default_mail_events=?2, updated_at=?3 WHERE username=?4",
+            params![new_email, new_events, now_string(), username],
+        )?;
+        let updated = tx.query_row(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users WHERE username=?1",
+            params![username],
+            row_to_user,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn admin_emails(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT email FROM users
+             WHERE role='admin' AND enabled=1 AND email IS NOT NULL AND TRIM(email) != ''
+             ORDER BY username",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_notification(
+        &self,
+        dedup_key: &str,
+        task_id: Option<TaskId>,
+        node_name: Option<&str>,
+        event_kind: &str,
+        recipient: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<bool> {
+        let now = crate::now_seconds();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO notifications
+               (dedup_key, task_id, node_name, event_kind, recipient, subject, body, status, attempts, next_retry_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9)",
+            params![
+                dedup_key,
+                task_id,
+                node_name,
+                event_kind,
+                recipient,
+                subject,
+                body,
+                now as i64,
+                now.to_string()
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn due_notifications(&self, now: u64, limit: usize) -> Result<Vec<Notification>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, dedup_key, task_id, node_name, event_kind, recipient, subject, body,
+                    status, attempts, next_retry_at, last_error, created_at, sent_at
+             FROM notifications
+             WHERE status='pending' AND next_retry_at <= ?1
+             ORDER BY next_retry_at, id
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now as i64, limit as i64], row_to_notification)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_notifications(&self) -> Result<Vec<Notification>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, dedup_key, task_id, node_name, event_kind, recipient, subject, body,
+                    status, attempts, next_retry_at, last_error, created_at, sent_at
+             FROM notifications
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], row_to_notification)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn mark_notification_sent(&self, id: i64, now: u64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE notifications SET status='sent', sent_at=?1, last_error=NULL WHERE id=?2",
+            params![now.to_string(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn defer_notification(&self, id: i64, next_retry_at: u64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE notifications SET next_retry_at=?1 WHERE id=?2 AND status='pending'",
+            params![next_retry_at as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_notification_failure(
+        &self,
+        id: i64,
+        attempts: u32,
+        next_retry_at: u64,
+        error: &str,
+    ) -> Result<()> {
+        let status = if attempts >= crate::mailer::MAX_NOTIFICATION_ATTEMPTS {
+            "failed"
+        } else {
+            "pending"
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE notifications SET status=?1, attempts=?2, next_retry_at=?3, last_error=?4 WHERE id=?5",
+            params![status, attempts, next_retry_at as i64, error, id],
+        )?;
+        Ok(())
+    }
 }
 
 /// Triggers keep audit writes in the same SQLite transaction as state changes,
@@ -559,6 +993,7 @@ fn install_history(conn: &Connection) -> Result<()> {
     fn snapshot(prefix: &str, old: Option<&str>) -> String {
         let fields = [
             "id",
+            "owner",
             "state",
             "node",
             "assigned_cpus",
@@ -617,7 +1052,8 @@ fn install_history(conn: &Connection) -> Result<()> {
             INSERT INTO task_events (task_id, attempt, at, kind, to_state)
             VALUES (NEW.id, NEW.attempt, NEW.created_at, 'submitted', NEW.state);
          END;
-         CREATE TRIGGER IF NOT EXISTS task_changed AFTER UPDATE ON tasks
+         DROP TRIGGER IF EXISTS task_changed;
+         CREATE TRIGGER task_changed AFTER UPDATE ON tasks
          WHEN OLD.state IS NOT NEW.state OR OLD.attempt IS NOT NEW.attempt
            OR OLD.recovery_pending IS NOT NEW.recovery_pending
            OR OLD.finished_at IS NOT NEW.finished_at
@@ -670,10 +1106,11 @@ fn resolve_log_path(
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
-    let spec_json: String = row.get(1)?;
-    let state: String = row.get(2)?;
+    let spec_json: String = row.get("spec_json")?;
+    let state: String = row.get("state")?;
     Ok(Task {
-        id: row.get(0)?,
+        id: row.get("id")?,
+        owner: row.get("owner")?,
         spec: serde_json::from_str(&spec_json).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
         })?,
@@ -689,23 +1126,61 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             "timed_out" => TaskState::TimedOut,
             _ => TaskState::Fail,
         },
-        node: row.get(3)?,
-        assigned_cpus: row.get(4)?,
-        assigned_gpus: row.get(12)?,
-        created_at: row.get(5)?,
-        started_at: row.get(6)?,
-        finished_at: row.get(7)?,
-        exit_code: row.get(8)?,
-        stdout_path: row.get(9)?,
-        stderr_path: row.get(10)?,
-        error: row.get(11)?,
-        attempt: row.get(13)?,
-        lease_id: row.get(14)?,
-        lease_expires_at: row.get(15)?,
-        external_id: row.get(16)?,
+        node: row.get("node")?,
+        assigned_cpus: row.get("assigned_cpus")?,
+        assigned_gpus: row.get("assigned_gpus")?,
+        created_at: row.get("created_at")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+        exit_code: row.get("exit_code")?,
+        stdout_path: row.get("stdout_path")?,
+        stderr_path: row.get("stderr_path")?,
+        error: row.get("error")?,
+        attempt: row.get("attempt")?,
+        lease_id: row.get("lease_id")?,
+        lease_expires_at: row.get("lease_expires_at")?,
+        external_id: row.get("external_id")?,
         cancel_confirmed: row.get::<_, i64>("cancel_confirmed")? != 0,
         completion_reason: row.get("completion_reason")?,
         recovery_pending: row.get("recovery_pending")?,
+    })
+}
+
+fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserInfo> {
+    let role_str: String = row.get("role")?;
+    let role = match role_str.as_str() {
+        "admin" => UserRole::Admin,
+        _ => UserRole::User,
+    };
+    let events_raw: String = row.get("default_mail_events")?;
+    let default_mail_events = parse_mail_events(&events_raw).unwrap_or_default();
+    Ok(UserInfo {
+        username: row.get("username")?,
+        role,
+        email: row.get("email")?,
+        default_mail_events,
+        enabled: row.get::<_, i64>("enabled")? != 0,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn row_to_notification(row: &rusqlite::Row<'_>) -> rusqlite::Result<Notification> {
+    Ok(Notification {
+        id: row.get("id")?,
+        dedup_key: row.get("dedup_key")?,
+        task_id: row.get("task_id")?,
+        node_name: row.get("node_name")?,
+        event_kind: row.get("event_kind")?,
+        recipient: row.get("recipient")?,
+        subject: row.get("subject")?,
+        body: row.get("body")?,
+        status: row.get("status")?,
+        attempts: row.get("attempts")?,
+        next_retry_at: row.get::<_, i64>("next_retry_at")?.max(0) as u64,
+        last_error: row.get("last_error")?,
+        created_at: row.get("created_at")?,
+        sent_at: row.get("sent_at")?,
     })
 }
 
@@ -735,6 +1210,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         assert_eq!(task.state, TaskState::Wait);
@@ -776,6 +1252,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         store.claim(task.id, "fed1", "0-0", "").unwrap();
@@ -835,6 +1312,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         let claimed = store.claim(task.id, "fed1", "0-0", "").unwrap().unwrap();
@@ -895,6 +1373,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         let second = store
@@ -914,6 +1393,7 @@ mod tests {
                 error_path: None,
                 depends_on: vec![first.id],
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         assert_eq!(
@@ -960,6 +1440,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         store.claim(lost.id, "fed1", "0-0", "").unwrap();
@@ -1002,6 +1483,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 2,
+                mail_events: None,
             })
             .unwrap();
         store.claim(retry.id, "fed1", "0-0", "").unwrap();
@@ -1045,6 +1527,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         let claimed = store.claim(task.id, "fed1", "0-0", "").unwrap().unwrap();
@@ -1110,6 +1593,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 2,
+                mail_events: None,
             })
             .unwrap();
         let first = store.claim(task.id, "fed1", "0-0", "").unwrap().unwrap();
@@ -1197,6 +1681,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         assert_eq!(
@@ -1222,6 +1707,7 @@ mod tests {
                 error_path: Some("errors/%j.err".into()),
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         assert_eq!(
@@ -1259,6 +1745,7 @@ mod tests {
             error_path: None,
             depends_on: Vec::new(),
             max_attempts: 1,
+            mail_events: None,
         };
         let (first, created) = store
             .submit_with_receipt(Some("request-1"), spec.clone())
@@ -1313,6 +1800,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         let claimed = store.claim(task.id, "fed1", "0-0", "").unwrap().unwrap();
@@ -1354,6 +1842,7 @@ mod tests {
                 error_path: None,
                 depends_on: Vec::new(),
                 max_attempts: 1,
+                mail_events: None,
             })
             .unwrap();
         store.cancel(task.id).unwrap();
@@ -1361,6 +1850,53 @@ mod tests {
         assert_eq!(store.list(None).unwrap().len(), 1);
         assert_eq!(store.clean(None).unwrap(), 1);
         assert!(store.list(None).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rejects_empty_command_and_relative_cwd() {
+        let root = std::env::temp_dir().join(format!("tri-validate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root.join("tri.db"), &root.join("data")).unwrap();
+        let empty_cmd = TaskSpec {
+            name: "empty".into(),
+            command: vec![],
+            external_id: None,
+            timeout_seconds: None,
+            requested_cpu: 1,
+            requested_mem_bytes: 0,
+            requested_gpus: 0,
+            scratch_cwd: false,
+            requested_node: None,
+            cwd: None,
+            env: Vec::new(),
+            output_path: None,
+            error_path: None,
+            depends_on: Vec::new(),
+            max_attempts: 1,
+            mail_events: None,
+        };
+        assert!(store.submit(empty_cmd).is_err());
+
+        let relative_cwd = TaskSpec {
+            name: "rel".into(),
+            command: vec!["true".into()],
+            external_id: None,
+            timeout_seconds: None,
+            requested_cpu: 1,
+            requested_mem_bytes: 0,
+            requested_gpus: 0,
+            scratch_cwd: false,
+            requested_node: None,
+            cwd: Some("relative/dir".into()),
+            env: Vec::new(),
+            output_path: None,
+            error_path: None,
+            depends_on: Vec::new(),
+            max_attempts: 1,
+            mail_events: None,
+        };
+        assert!(store.submit(relative_cwd).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 }

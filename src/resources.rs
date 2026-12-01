@@ -10,6 +10,22 @@ use std::path::{Component, Path, PathBuf};
 pub const DEFAULT_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 pub const ENFORCEMENT_EXIT_CODE: i32 = 78;
 
+pub fn page_size() -> u64 {
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 { size as u64 } else { 4096 }
+}
+
+/// Align a memory limit down to the host page size when it is at least one page,
+/// so systemd/kernel page rounding never produces an effective limit above the reservation.
+pub fn aligned_memory_limit(requested_bytes: u64) -> u64 {
+    let page = page_size();
+    if requested_bytes >= page {
+        requested_bytes - (requested_bytes % page)
+    } else {
+        requested_bytes
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Limits {
     pub cpus: String,
@@ -47,7 +63,8 @@ pub fn parse_set(value: &str) -> Result<BTreeSet<u32>> {
 }
 
 pub fn cgroup_path(root: &Path, relative: &str) -> Result<PathBuf> {
-    let relative = Path::new(relative.trim_start_matches('/'));
+    let relative = Path::new(relative.trim().trim_start_matches('/'));
+    ensure!(!relative.as_os_str().is_empty(), "empty cgroup path");
     ensure!(
         relative
             .components()
@@ -234,10 +251,14 @@ fn redirect_logs(limits: &Limits) -> Result<()> {
                 .append(true)
                 .open(path)
                 .with_context(|| format!("task account cannot open log {path}"))?;
-            ensure!(
-                unsafe { libc::dup2(file.as_raw_fd(), fd) } >= 0,
-                "redirecting task log failed"
-            );
+            if file.as_raw_fd() == fd {
+                std::mem::forget(file);
+            } else {
+                ensure!(
+                    unsafe { libc::dup2(file.as_raw_fd(), fd) } >= 0,
+                    "redirecting task log failed"
+                );
+            }
         }
     }
     Ok(())
@@ -327,5 +348,12 @@ mod tests {
             assert!(parse_set(value).is_err());
         }
         assert!(cgroup_path(Path::new("/sys/fs/cgroup"), "/../../tmp").is_err());
+        assert!(cgroup_path(Path::new("/sys/fs/cgroup"), "").is_err());
+        assert!(cgroup_path(Path::new("/sys/fs/cgroup"), "/").is_err());
+        let page = page_size();
+        assert_eq!(aligned_memory_limit(page), page);
+        assert_eq!(aligned_memory_limit(page + 123), page);
+        assert_eq!(aligned_memory_limit(page * 2 + 1), page * 2);
+        assert_eq!(aligned_memory_limit(1024), 1024);
     }
 }

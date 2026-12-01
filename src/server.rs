@@ -1,17 +1,58 @@
-use crate::model::{NodeHeartbeat, NodeInfo, NodeRegistration, Task, TaskId, TaskState};
+use crate::mailer::{
+    Mailer, SmtpConfig, allowed_domains_from_env, format_quarantine_email, format_task_email,
+    validate_email,
+};
+use crate::model::{
+    NodeHeartbeat, NodeInfo, NodeRegistration, Task, TaskId, TaskState, UserInfo, UserRole,
+};
 use crate::protocol::{PROTOCOL_VERSION, Request, Response, capabilities};
 use crate::store::{DependencyStatus, LEASE_SECONDS, Store};
 use crate::{socket_path, tcp_addr};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    User {
+        username: String,
+        uid: u32,
+        role: UserRole,
+    },
+    Node,
+    /// In-process / legacy test context with full permissions.
+    Internal,
+}
+
+impl Caller {
+    pub fn is_admin(&self) -> bool {
+        matches!(
+            self,
+            Self::User {
+                role: UserRole::Admin,
+                ..
+            } | Self::Internal
+        )
+    }
+
+    pub fn username(&self) -> Option<&str> {
+        match self {
+            Self::User { username, .. } => Some(username.as_str()),
+            Self::Node | Self::Internal => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Server {
     pub store: Arc<Store>,
     pub nodes: Arc<Mutex<HashMap<String, NodeInfo>>>,
+    pub mailer: Option<Arc<Mailer>>,
+    pub allowed_mail_domains: Arc<Vec<String>>,
+    pub admin_emails: Arc<Vec<String>>,
+    pub notifications_enabled: bool,
 }
 
 impl Server {
@@ -19,10 +60,56 @@ impl Server {
         Self {
             store: Arc::new(store),
             nodes: Arc::new(Mutex::new(HashMap::new())),
+            mailer: None,
+            allowed_mail_domains: Arc::new(allowed_domains_from_env()),
+            admin_emails: Arc::new(Vec::new()),
+            notifications_enabled: false,
         }
     }
 
-    pub async fn serve(self) -> Result<()> {
+    pub fn with_mailer(mut self, mailer: Arc<Mailer>) -> Self {
+        let config = mailer.config();
+        self.allowed_mail_domains = Arc::new(config.allowed_domains.clone());
+        self.admin_emails = Arc::new(config.admin_emails.clone());
+        self.mailer = Some(mailer);
+        self.notifications_enabled = true;
+        self
+    }
+
+    pub fn with_notifications_enabled(
+        mut self,
+        admin_emails: Vec<String>,
+        allowed_domains: Vec<String>,
+    ) -> Self {
+        self.admin_emails = Arc::new(admin_emails);
+        self.allowed_mail_domains = Arc::new(allowed_domains);
+        self.notifications_enabled = true;
+        self
+    }
+
+    pub async fn serve(mut self) -> Result<()> {
+        if let Ok(raw_admins) = std::env::var("TRI_ADMINS") {
+            let admins: Vec<String> = raw_admins
+                .split(',')
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect();
+            self.store.ensure_admins(&admins)?;
+        }
+        if self.mailer.is_none()
+            && let Some(smtp) = SmtpConfig::from_env()?
+        {
+            let mailer = Arc::new(Mailer::new(smtp)?);
+            tracing::info!(host = %mailer.config().host, port = mailer.config().port, "SMTP notifications enabled");
+            self = self.with_mailer(mailer);
+        }
+        if let Some(mailer) = self.mailer.clone() {
+            let store = self.store.clone();
+            tokio::spawn(async move {
+                crate::mailer::run_outbox_worker(store, mailer).await;
+            });
+        }
+
         let socket = socket_path();
         if let Some(parent) = socket.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -30,14 +117,27 @@ impl Server {
         let _ = tokio::fs::remove_file(&socket).await;
         let unix = UnixListener::bind(&socket)
             .with_context(|| format!("binding Unix socket {}", socket.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = parse_socket_mode()?;
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(mode)).with_context(
+                || format!("setting permissions {:o} on {}", mode, socket.display()),
+            )?;
+        }
         let tcp = TcpListener::bind(tcp_addr()).await?;
         tracing::info!(socket = %socket.display(), "tri-server ready");
-        let auth_token = std::env::var("TRI_AUTH_TOKEN")
+        let node_token = std::env::var("TRI_NODE_TOKEN")
             .ok()
-            .filter(|token| !token.trim().is_empty());
-        if auth_token.is_none() {
+            .filter(|token| !token.trim().is_empty())
+            .or_else(|| {
+                std::env::var("TRI_AUTH_TOKEN")
+                    .ok()
+                    .filter(|token| !token.trim().is_empty())
+            });
+        if node_token.is_none() {
             tracing::warn!(
-                "TCP authentication is disabled; set TRI_AUTH_TOKEN for client authentication"
+                "TCP node authentication is disabled; set TRI_NODE_TOKEN for compute-client authentication"
             );
         }
 
@@ -58,9 +158,18 @@ impl Server {
                 match unix.accept().await {
                     Ok((stream, _)) => {
                         let server = unix_server.clone();
+                        let peer_uid = match stream.peer_cred() {
+                            Ok(cred) => cred.uid(),
+                            Err(error) => {
+                                tracing::warn!(%error, "failed to read Unix peer credentials");
+                                continue;
+                            }
+                        };
                         tokio::spawn(async move {
-                            if let Err(error) = handle_stream(server, stream, false, None).await {
-                                tracing::warn!(%error, "Unix request failed");
+                            if let Err(error) =
+                                handle_stream(server, stream, PeerKind::Unix(peer_uid), None).await
+                            {
+                                tracing::warn!(uid = peer_uid, %error, "Unix request failed");
                             }
                         });
                     }
@@ -70,18 +179,96 @@ impl Server {
         });
 
         loop {
-            let (stream, peer) = tcp.accept().await?;
-            let server = self.clone();
-            let auth_token = auth_token.clone();
-            tokio::spawn(async move {
-                if let Err(error) = handle_stream(server, stream, true, auth_token).await {
-                    tracing::warn!(%peer, %error, "TCP request failed");
+            match tcp.accept().await {
+                Ok((stream, peer)) => {
+                    let server = self.clone();
+                    let node_token = node_token.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            handle_stream(server, stream, PeerKind::Tcp, node_token).await
+                        {
+                            tracing::warn!(%peer, %error, "TCP request failed");
+                        }
+                    });
                 }
-            });
+                Err(error) => {
+                    tracing::error!(%error, "TCP accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
         }
     }
 
+    pub fn authenticate_unix_uid(&self, uid: u32) -> Result<Caller> {
+        let username = resolve_uid_username(uid)?;
+        if uid == 0 {
+            return Ok(Caller::User {
+                username,
+                uid: 0,
+                role: UserRole::Admin,
+            });
+        }
+        if let Some(user) = self.store.get_user(&username)? {
+            anyhow::ensure!(
+                user.enabled,
+                "user {username:?} is disabled; contact an administrator"
+            );
+            return Ok(Caller::User {
+                username,
+                uid,
+                role: user.role,
+            });
+        }
+        if !self.store.has_users()? && uid == unsafe { libc::geteuid() } {
+            return Ok(Caller::User {
+                username,
+                uid,
+                role: UserRole::Admin,
+            });
+        }
+        anyhow::bail!(
+            "user {username:?} is not registered; ask an administrator to run 'tri_user add {username}'"
+        )
+    }
+
+    pub fn server_capabilities(&self, has_node_token: bool) -> Vec<String> {
+        let mut caps = capabilities();
+        if self.notifications_enabled {
+            caps.push("smtp_notifications".into());
+        }
+        if has_node_token {
+            caps.push("tcp_auth_token".into());
+        }
+        caps
+    }
+
     pub fn handle(&self, request: Request) -> Result<Response> {
+        self.handle_as(&Caller::Internal, request)
+    }
+
+    pub fn handle_as(&self, caller: &Caller, request: Request) -> Result<Response> {
+        let is_node_rpc = matches!(
+            request,
+            Request::Register { .. }
+                | Request::Reconcile { .. }
+                | Request::Heartbeat { .. }
+                | Request::Poll { .. }
+                | Request::Complete { .. }
+        );
+        if !matches!(request, Request::Hello { .. }) {
+            if is_node_rpc {
+                anyhow::ensure!(
+                    matches!(caller, Caller::Node | Caller::Internal),
+                    "permission denied: node RPC is only allowed for compute clients"
+                );
+            } else {
+                anyhow::ensure!(
+                    !matches!(caller, Caller::Node),
+                    "permission denied: CLI requests require the server Unix socket"
+                );
+            }
+        }
+
         match request {
             Request::Hello {
                 protocol_version, ..
@@ -92,41 +279,143 @@ impl Server {
                 );
                 Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,
-                    capabilities: capabilities(),
+                    capabilities: self.server_capabilities(false),
                 })
             }
-            Request::Submit { request_id, spec } => {
-                let (task, created) = self
-                    .store
-                    .submit_with_receipt(request_id.as_deref(), spec)?;
+            Request::Submit {
+                request_id,
+                mut spec,
+            } => {
+                if let Caller::User { uid: 0, .. } = caller {
+                    anyhow::bail!("root cannot submit compute tasks; run as a non-root user");
+                }
+                let owner = caller.username();
+                if let Some(username) = owner {
+                    let user = self.store.get_user(username)?;
+                    let has_email = user
+                        .as_ref()
+                        .and_then(|u| u.email.as_deref())
+                        .is_some_and(|e| !e.trim().is_empty());
+                    match &spec.mail_events {
+                        Some(events) if !events.is_empty() => {
+                            let normalized = crate::model::normalize_mail_events(events)?;
+                            if !normalized.is_empty() {
+                                anyhow::ensure!(
+                                    has_email,
+                                    "mail notifications requested, but user {username:?} has no email configured; run 'tri_user set-email <EMAIL>'"
+                                );
+                            }
+                            spec.mail_events = Some(normalized);
+                        }
+                        Some(_) => {
+                            spec.mail_events = Some(Vec::new());
+                        }
+                        None => {
+                            let inherited = if has_email {
+                                user.map(|u| u.default_mail_events).unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            spec.mail_events = Some(inherited);
+                        }
+                    }
+                }
+                let (task, created) =
+                    self.store
+                        .submit_with_receipt_for_owner(owner, request_id.as_deref(), spec)?;
                 Ok(Response::Submitted { task, created })
             }
-            Request::List { state } => Ok(Response::Tasks(self.store.list(state.as_deref())?)),
+            Request::List { state, owner, mine } => {
+                anyhow::ensure!(
+                    !(mine && owner.is_some()),
+                    "cannot specify both mine and owner filters"
+                );
+                let effective_owner = if mine {
+                    let username = caller
+                        .username()
+                        .context("no user identity available for mine filter")?;
+                    Some(username)
+                } else {
+                    owner.as_deref()
+                };
+                let tasks = self
+                    .store
+                    .list_filtered(state.as_deref(), effective_owner)?
+                    .into_iter()
+                    .map(|task| task.redacted_for_viewer(caller.username(), caller.is_admin()))
+                    .collect();
+                Ok(Response::Tasks(tasks))
+            }
             Request::Get { id } => match self.store.get(id)? {
-                Some(task) => Ok(Response::Task(task)),
+                Some(task) => Ok(Response::Task(
+                    task.redacted_for_viewer(caller.username(), caller.is_admin()),
+                )),
                 None => Ok(Response::Error(format!("task {id} does not exist"))),
             },
-            Request::History { id } => Ok(Response::History(self.store.history(id)?)),
+            Request::History { id } => {
+                let mut history = self.store.history(id)?;
+                history.attempts = history
+                    .attempts
+                    .into_iter()
+                    .map(|task| task.redacted_for_viewer(caller.username(), caller.is_admin()))
+                    .collect();
+                Ok(Response::History(history))
+            }
             Request::ConfirmStopped {
                 id,
                 attempt,
                 reason,
                 retry,
-            } => Ok(Response::Task(
-                self.store.confirm_stopped(id, attempt, &reason, retry)?,
-            )),
+            } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                let task = self.store.confirm_stopped(id, attempt, &reason, retry)?;
+                if !retry {
+                    let event_kind = if task.state == TaskState::Cancel {
+                        "cancel"
+                    } else {
+                        "fail"
+                    };
+                    if let Err(error) = self.notify_task_event(&task, event_kind) {
+                        tracing::warn!(task = task.id, %error, "failed to enqueue notification");
+                    }
+                }
+                Ok(Response::Task(task))
+            }
             Request::GetExternal { external_id } => match self.store.get_external(&external_id)? {
-                Some(task) => Ok(Response::Task(task)),
+                Some(task) => Ok(Response::Task(
+                    task.redacted_for_viewer(caller.username(), caller.is_admin()),
+                )),
                 None => Ok(Response::Error(format!(
                     "external_id {external_id:?} does not exist"
                 ))),
             },
             Request::Cancel { id } => {
+                let Some(existing) = self.store.get(id)? else {
+                    return Ok(Response::Error(format!("task {id} does not exist")));
+                };
+                if !caller.is_admin() {
+                    anyhow::ensure!(
+                        existing.owner.as_deref() == caller.username(),
+                        "permission denied: you can only cancel your own tasks"
+                    );
+                }
+                let was_confirmed = existing.cancel_confirmed;
                 match self.store.cancel(id)? {
                     // A running process still owns its allocation until it reports
                     // completion.  The node will see the `cancel` state on its
                     // next heartbeat and terminate the process.
-                    Some(task) => Ok(Response::Task(task)),
+                    Some(task) => {
+                        if !was_confirmed
+                            && task.cancel_confirmed
+                            && let Err(error) = self.notify_task_event(&task, "cancel")
+                        {
+                            tracing::warn!(task = task.id, %error, "failed to enqueue cancel notification");
+                        }
+                        Ok(Response::Task(task))
+                    }
                     None => Ok(Response::Error(format!("task {id} does not exist"))),
                 }
             }
@@ -151,9 +440,149 @@ impl Server {
                         .collect(),
                 ))
             }
-            Request::Clean { older_than_seconds } => Ok(Response::Cleaned {
-                removed: self.store.clean(older_than_seconds)?,
-            }),
+            Request::Clean { older_than_seconds } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                Ok(Response::Cleaned {
+                    removed: self.store.clean(older_than_seconds)?,
+                })
+            }
+            Request::UserWhoami => match caller {
+                Caller::User { username, role, .. } => {
+                    if let Some(user) = self.store.get_user(username)? {
+                        Ok(Response::User(user))
+                    } else {
+                        let now = crate::now_string();
+                        Ok(Response::User(UserInfo {
+                            username: username.clone(),
+                            role: *role,
+                            email: None,
+                            default_mail_events: Vec::new(),
+                            enabled: true,
+                            created_at: now.clone(),
+                            updated_at: now,
+                        }))
+                    }
+                }
+                Caller::Internal => anyhow::bail!("no user identity on internal caller"),
+                Caller::Node => unreachable!(),
+            },
+            Request::UserUpdateSelf {
+                email,
+                clear_email,
+                default_mail_events,
+            } => {
+                let Caller::User { username, uid, .. } = caller else {
+                    anyhow::bail!("no user identity to update");
+                };
+                anyhow::ensure!(
+                    *uid != 0,
+                    "root does not have a task user profile; use --user <USERNAME> as administrator"
+                );
+                anyhow::ensure!(
+                    !(clear_email && email.is_some()),
+                    "cannot specify both email and clear_email"
+                );
+                let validated_email = email
+                    .as_deref()
+                    .map(|raw| validate_email(raw, &self.allowed_mail_domains))
+                    .transpose()?;
+                // In single-user compatibility mode, bootstrap the caller's row on first self-update.
+                if self.store.get_user(username)?.is_none() && !self.store.has_users()? {
+                    self.store.add_user(username, UserRole::Admin, None, &[])?;
+                }
+                let updated = self.store.update_user_self(
+                    username,
+                    validated_email.as_deref(),
+                    clear_email,
+                    default_mail_events.as_deref(),
+                )?;
+                Ok(Response::User(updated))
+            }
+            Request::UserList => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                Ok(Response::Users(self.store.list_users()?))
+            }
+            Request::UserAdd {
+                username,
+                role,
+                email,
+                default_mail_events,
+            } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                // Prevent a single-user compatibility admin from locking themselves out
+                // if they add another user before registering themselves.
+                if let Caller::User {
+                    username: caller_name,
+                    uid,
+                    ..
+                } = caller
+                    && *uid != 0
+                    && !self.store.has_users()?
+                    && caller_name != &username
+                {
+                    self.store
+                        .add_user(caller_name, UserRole::Admin, None, &[])?;
+                }
+                let validated_email = email
+                    .as_deref()
+                    .map(|raw| validate_email(raw, &self.allowed_mail_domains))
+                    .transpose()?;
+                let created = self.store.add_user(
+                    &username,
+                    role,
+                    validated_email.as_deref(),
+                    &default_mail_events,
+                )?;
+                Ok(Response::User(created))
+            }
+            Request::UserSetRole { username, role } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                Ok(Response::User(self.store.set_user_role(&username, role)?))
+            }
+            Request::UserSetEmail { username, email } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                let validated_email = email
+                    .as_deref()
+                    .map(|raw| validate_email(raw, &self.allowed_mail_domains))
+                    .transpose()?;
+                Ok(Response::User(
+                    self.store
+                        .set_user_email(&username, validated_email.as_deref())?,
+                ))
+            }
+            Request::UserSetEnabled { username, enabled } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                Ok(Response::User(
+                    self.store.set_user_enabled(&username, enabled)?,
+                ))
+            }
+            Request::UserTestMail { .. } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                anyhow::bail!(
+                    "test mail requires an active async server stream with SMTP configured"
+                )
+            }
             Request::Register { node } => {
                 self.register(node);
                 Ok(Response::Ok)
@@ -172,6 +601,120 @@ impl Server {
                 Ok(Response::Ok)
             }
         }
+    }
+
+    async fn handle_test_mail(
+        &self,
+        caller: &Caller,
+        recipient: Option<String>,
+    ) -> Result<Response> {
+        anyhow::ensure!(
+            !matches!(caller, Caller::Node),
+            "permission denied: CLI requests require the server Unix socket"
+        );
+        anyhow::ensure!(
+            caller.is_admin(),
+            "permission denied: administrator role required"
+        );
+        let Some(mailer) = &self.mailer else {
+            anyhow::bail!(
+                "SMTP is not configured; set TRI_SMTP_HOST and TRI_SMTP_FROM on tri-server"
+            );
+        };
+        let target = if let Some(raw) = recipient {
+            validate_email(&raw, &self.allowed_mail_domains)?
+        } else if let Some(username) = caller.username()
+            && let Some(user) = self.store.get_user(username)?
+            && let Some(email) = user.email
+        {
+            email
+        } else if let Some(first_admin) = self.admin_emails.first() {
+            first_admin.clone()
+        } else {
+            anyhow::bail!(
+                "no recipient specified and caller has no email configured; pass --to <EMAIL>"
+            );
+        };
+        mailer
+            .send(
+                &target,
+                "[TriQueue] SMTP test notification",
+                "This is a test email from TriQueue confirming that SMTP delivery works.\n",
+            )
+            .await?;
+        Ok(Response::Message(format!("test email sent to {target}")))
+    }
+
+    fn notify_task_event(&self, task: &Task, event_kind: &str) -> Result<()> {
+        if !self.notifications_enabled {
+            return Ok(());
+        }
+        let subscribed = task
+            .spec
+            .mail_events
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|event| event == event_kind);
+        if !subscribed {
+            return Ok(());
+        }
+        let Some(owner) = task.owner.as_deref() else {
+            return Ok(());
+        };
+        let Some(email) = self.store.get_user(owner)?.and_then(|u| u.email) else {
+            return Ok(());
+        };
+        let (subject, body) = format_task_email(task, event_kind);
+        let dedup_key = format!(
+            "task:{}:attempt:{}:event:{event_kind}:{email}",
+            task.id, task.attempt
+        );
+        self.store.enqueue_notification(
+            &dedup_key,
+            Some(task.id),
+            task.node.as_deref(),
+            event_kind,
+            &email,
+            &subject,
+            &body,
+        )?;
+        Ok(())
+    }
+
+    fn notify_quarantine(&self, expired: &[Task]) -> Result<()> {
+        if !self.notifications_enabled || expired.is_empty() {
+            return Ok(());
+        }
+        let mut recipients = BTreeSet::new();
+        for email in self.store.admin_emails()? {
+            recipients.insert(email);
+        }
+        for email in self.admin_emails.iter() {
+            recipients.insert(email.clone());
+        }
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        for task in expired {
+            let (subject, body) = format_quarantine_email(task);
+            for recipient in &recipients {
+                let dedup_key = format!(
+                    "quarantine:task:{}:attempt:{}:{recipient}",
+                    task.id, task.attempt
+                );
+                self.store.enqueue_notification(
+                    &dedup_key,
+                    Some(task.id),
+                    task.node.as_deref(),
+                    "quarantine",
+                    recipient,
+                    &subject,
+                    &body,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn register(&self, node: NodeRegistration) {
@@ -221,7 +764,10 @@ impl Server {
                 && task.lease_id == running.lease_id
                 && let Some(lease_id) = &running.lease_id
             {
-                self.store.renew_lease(running.id, lease_id)?;
+                let (_, expired) = self.store.renew_lease_with_expired(running.id, lease_id)?;
+                if let Err(error) = self.notify_quarantine(&expired) {
+                    tracing::warn!(%error, "failed to enqueue quarantine notifications");
+                }
                 if task.state == TaskState::Cancel {
                     cancelled.push(task.id);
                 }
@@ -274,7 +820,10 @@ impl Server {
         if !node.online {
             return Ok(None);
         }
-        self.store.reap_expired(crate::now_seconds())?;
+        let expired = self.store.reap_expired(crate::now_seconds())?;
+        if let Err(error) = self.notify_quarantine(&expired) {
+            tracing::warn!(%error, "failed to enqueue quarantine notifications");
+        }
         let all_tasks = self.store.list(None)?;
         if all_tasks
             .iter()
@@ -298,11 +847,18 @@ impl Server {
             {
                 continue;
             }
+            if !node_supports_owner(node, task.owner.as_deref()) {
+                continue;
+            }
             match self.store.dependency_status(task)? {
                 DependencyStatus::Ready => {}
                 DependencyStatus::Waiting => continue,
                 DependencyStatus::Blocked(reason) => {
-                    self.store.block(task.id, &reason)?;
+                    if let Some(blocked) = self.store.block(task.id, &reason)?
+                        && let Err(error) = self.notify_task_event(&blocked, "fail")
+                    {
+                        tracing::warn!(task = blocked.id, %error, "failed to enqueue blocked notification");
+                    }
                     continue;
                 }
             }
@@ -326,6 +882,9 @@ impl Server {
                 continue;
             };
             if let Some(task) = self.store.claim(task.id, node_name, &cpus, &gpus)? {
+                if let Err(error) = self.notify_task_event(&task, "begin") {
+                    tracing::warn!(task = task.id, %error, "failed to enqueue begin notification");
+                }
                 return Ok(Some(crate::model::TaskAssignment { task, cpus, gpus }));
             }
         }
@@ -333,12 +892,30 @@ impl Server {
     }
 
     fn complete(&self, result: &crate::model::TaskResult) -> Result<()> {
-        self.store.complete(result)?;
+        let (task, changed) = self.store.complete_with_changed(result)?;
+        if changed && let Some(task) = task {
+            let event_kind = match task.state {
+                TaskState::Done => Some("end"),
+                TaskState::Cancel => Some("cancel"),
+                TaskState::Fail | TaskState::TimedOut | TaskState::Lost | TaskState::Blocked => {
+                    Some("fail")
+                }
+                _ => None,
+            };
+            if let Some(kind) = event_kind
+                && let Err(error) = self.notify_task_event(&task, kind)
+            {
+                tracing::warn!(task = task.id, %error, "failed to enqueue completion notification");
+            }
+        }
         Ok(())
     }
 
     fn reap_expired(&self) -> Result<()> {
-        self.store.reap_expired(crate::now_seconds())?;
+        let expired = self.store.reap_expired(crate::now_seconds())?;
+        if let Err(error) = self.notify_quarantine(&expired) {
+            tracing::warn!(%error, "failed to enqueue quarantine notifications");
+        }
         let now = crate::now_seconds();
         let mut nodes = self.nodes.lock().expect("nodes mutex poisoned");
         for node in nodes.values_mut() {
@@ -347,6 +924,32 @@ impl Server {
         }
         Ok(())
     }
+}
+
+fn node_supports_owner(node: &NodeInfo, owner: Option<&str>) -> bool {
+    let Some(owner) = owner else {
+        return true;
+    };
+    let has_user_policy = node.capabilities.iter().any(|cap| {
+        cap.starts_with("task_user:")
+            || cap.starts_with("allow_user:")
+            || cap.starts_with("allow_group:")
+    });
+    if !has_user_policy {
+        return true;
+    }
+    if node
+        .capabilities
+        .iter()
+        .any(|cap| cap.starts_with("allow_group:"))
+    {
+        return true;
+    }
+    let task_user_cap = format!("task_user:{owner}");
+    let allow_user_cap = format!("allow_user:{owner}");
+    node.capabilities
+        .iter()
+        .any(|cap| cap == &task_user_cap || cap == &allow_user_cap)
 }
 
 /// One reservation snapshot powers both admission and node display.
@@ -444,6 +1047,7 @@ mod tests {
             error_path: None,
             depends_on: Vec::new(),
             max_attempts: 1,
+            mail_events: None,
         }
     }
 
@@ -1021,12 +1625,634 @@ mod tests {
         assert_eq!(node_view(&server).cpu_used, 24);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[tokio::test]
+    async fn hello_auth_error_is_propagated_and_oversized_requests_rejected() {
+        let (server, root) = test_server("stream-auth");
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(handle_stream(
+            server.clone(),
+            server_stream,
+            PeerKind::Tcp,
+            Some("secret-token".into()),
+        ));
+        let err = crate::client::exchange(
+            client_stream,
+            &Request::Poll {
+                node: "fed1".into(),
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("authentication failed"),
+            "expected auth error, got: {err}"
+        );
+        server_task.await.unwrap().unwrap();
+
+        // Disabled TCP auth allows node RPCs even if client sends an arbitrary token,
+        // while rejecting CLI RPCs over TCP.
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(handle_stream(
+            server.clone(),
+            server_stream,
+            PeerKind::Tcp,
+            None,
+        ));
+        let (mut reader, mut writer) = tokio::io::split(client_stream);
+        writer
+            .write_all(
+                format!(
+                    "{}\n{}\n{}\n",
+                    serde_json::to_string(&Request::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        auth_token: Some("ignored".into()),
+                    })
+                    .unwrap(),
+                    serde_json::to_string(&Request::Poll {
+                        node: "fed1".into(),
+                    })
+                    .unwrap(),
+                    serde_json::to_string(&Request::Nodes).unwrap()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let mut buf_reader = BufReader::new(&mut reader);
+        let mut line = String::new();
+        buf_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Response>(line.trim()).unwrap(),
+            Response::Hello { .. }
+        ));
+        line.clear();
+        buf_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Response>(line.trim()).unwrap(),
+            Response::Assignment(None)
+        ));
+        line.clear();
+        buf_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Response>(line.trim()).unwrap(),
+            Response::Error(msg) if msg.contains("Unix socket")
+        ));
+        drop(buf_reader);
+        drop(reader);
+        drop(writer);
+        server_task.await.unwrap().unwrap();
+
+        // Oversized line without newline is rejected instead of growing unboundedly.
+        let (mut client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(handle_stream(server, server_stream, PeerKind::Tcp, None));
+        let oversized = vec![b'a'; MAX_REQUEST_BYTES + 16];
+        let _ = client_stream.write_all(&oversized).await;
+        drop(client_stream);
+        let result = server_task.await.unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds maximum size")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn multi_user_rbac_redaction_and_node_capability_matching() {
+        let (server, root) = test_server("multi-user-rbac");
+        let admin = Caller::User {
+            username: "admin1".into(),
+            uid: 1000,
+            role: UserRole::Admin,
+        };
+        let alice = Caller::User {
+            username: "alice".into(),
+            uid: 1001,
+            role: UserRole::User,
+        };
+        let bob = Caller::User {
+            username: "bob".into(),
+            uid: 1002,
+            role: UserRole::User,
+        };
+        let root_caller = Caller::User {
+            username: "root".into(),
+            uid: 0,
+            role: UserRole::Admin,
+        };
+
+        server
+            .handle_as(
+                &admin,
+                Request::UserAdd {
+                    username: "admin1".into(),
+                    role: UserRole::Admin,
+                    email: Some("admin@lab.edu".into()),
+                    default_mail_events: vec![],
+                },
+            )
+            .unwrap();
+        server
+            .handle_as(
+                &admin,
+                Request::UserAdd {
+                    username: "alice".into(),
+                    role: UserRole::User,
+                    email: Some("alice@lab.edu".into()),
+                    default_mail_events: vec!["end".into(), "fail".into()],
+                },
+            )
+            .unwrap();
+        server
+            .handle_as(
+                &admin,
+                Request::UserAdd {
+                    username: "bob".into(),
+                    role: UserRole::User,
+                    email: None,
+                    default_mail_events: vec![],
+                },
+            )
+            .unwrap();
+
+        // Last enabled admin cannot be demoted or disabled.
+        assert!(
+            server
+                .handle_as(
+                    &admin,
+                    Request::UserSetRole {
+                        username: "admin1".into(),
+                        role: UserRole::User,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .handle_as(
+                    &admin,
+                    Request::UserSetEnabled {
+                        username: "admin1".into(),
+                        enabled: false,
+                    },
+                )
+                .is_err()
+        );
+
+        // Root cannot submit compute tasks.
+        assert!(
+            server
+                .handle_as(
+                    &root_caller,
+                    Request::Submit {
+                        request_id: None,
+                        spec: spec("root-job", 1),
+                    },
+                )
+                .is_err()
+        );
+
+        // Regular users cannot run admin or node RPCs.
+        assert!(server.handle_as(&alice, Request::UserList).is_err());
+        assert!(
+            server
+                .handle_as(
+                    &alice,
+                    Request::Clean {
+                        older_than_seconds: None,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .handle_as(
+                    &alice,
+                    Request::Poll {
+                        node: "fed1".into(),
+                    },
+                )
+                .is_err()
+        );
+
+        // Bob has no email, so explicit mail_events must be rejected on submit.
+        let mut bob_mail_spec = spec("bob-mail", 1);
+        bob_mail_spec.mail_events = Some(vec!["end".into()]);
+        assert!(
+            server
+                .handle_as(
+                    &bob,
+                    Request::Submit {
+                        request_id: None,
+                        spec: bob_mail_spec,
+                    },
+                )
+                .is_err()
+        );
+
+        // Alice submits with secret env; inherits default mail_events.
+        let mut alice_spec = spec("alice-job", 1);
+        alice_spec.env = vec![("API_KEY".into(), "top-secret".into())];
+        let Response::Submitted {
+            task: alice_task, ..
+        } = server
+            .handle_as(
+                &alice,
+                Request::Submit {
+                    request_id: None,
+                    spec: alice_spec,
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(alice_task.owner.as_deref(), Some("alice"));
+        assert_eq!(
+            alice_task.spec.mail_events.as_deref(),
+            Some(&["end".to_owned(), "fail".to_owned()][..])
+        );
+
+        // Bob submits his own job.
+        let Response::Submitted { task: bob_task, .. } = server
+            .handle_as(
+                &bob,
+                Request::Submit {
+                    request_id: None,
+                    spec: spec("bob-job", 1),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+
+        // Bob can view all tasks, but Alice's env is redacted.
+        let Response::Tasks(all_tasks) = server
+            .handle_as(
+                &bob,
+                Request::List {
+                    state: None,
+                    owner: None,
+                    mine: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(all_tasks.len(), 2);
+        let alice_seen_by_bob = all_tasks.iter().find(|t| t.id == alice_task.id).unwrap();
+        assert!(alice_seen_by_bob.spec.env.is_empty());
+
+        // Filtering by mine and owner works in a single request.
+        let Response::Tasks(mine) = server
+            .handle_as(
+                &bob,
+                Request::List {
+                    state: None,
+                    owner: None,
+                    mine: true,
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, bob_task.id);
+        assert!(
+            server
+                .handle_as(
+                    &bob,
+                    Request::List {
+                        state: None,
+                        owner: Some("alice".into()),
+                        mine: true,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            server
+                .handle_as(
+                    &bob,
+                    Request::UserUpdateSelf {
+                        email: Some("bob@lab.edu".into()),
+                        clear_email: true,
+                        default_mail_events: None,
+                    },
+                )
+                .is_err()
+        );
+        // smtp_notifications capability is only advertised when notifications are enabled.
+        assert!(
+            !server
+                .server_capabilities(false)
+                .iter()
+                .any(|cap| cap == "smtp_notifications")
+        );
+
+        // Alice and Admin still see Alice's full env.
+        let Response::Task(alice_self) = server
+            .handle_as(&alice, Request::Get { id: alice_task.id })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(alice_self.spec.env.len(), 1);
+        let Response::Task(alice_admin) = server
+            .handle_as(&admin, Request::Get { id: alice_task.id })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(alice_admin.spec.env.len(), 1);
+
+        // Bob cannot cancel Alice's task, but Admin can.
+        assert!(
+            server
+                .handle_as(&bob, Request::Cancel { id: alice_task.id })
+                .is_err()
+        );
+        server
+            .handle_as(&admin, Request::Cancel { id: alice_task.id })
+            .unwrap();
+
+        // Node capability matching: restrict fed1 to alice only -> bob's task is not assigned.
+        server
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut("fed1")
+            .unwrap()
+            .capabilities = vec!["task_user:alice".into()];
+        let Response::Assignment(assigned) = server
+            .handle_as(
+                &Caller::Node,
+                Request::Poll {
+                    node: "fed1".into(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(assigned.is_none());
+
+        // Allowing bob on fed1 permits polling bob's task.
+        server
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut("fed1")
+            .unwrap()
+            .capabilities = vec!["multi_user".into(), "allow_user:bob".into()];
+        let Response::Assignment(Some(assigned)) = server
+            .handle_as(
+                &Caller::Node,
+                Request::Poll {
+                    node: "fed1".into(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(assigned.task.id, bob_task.id);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn notifications_outbox_enqueues_deduplicates_retries_and_alerts_admins() {
+        let (server, root) = test_server("mail-outbox");
+        let server =
+            server.with_notifications_enabled(vec!["ops@lab.edu".into()], vec!["lab.edu".into()]);
+        assert!(
+            server
+                .server_capabilities(false)
+                .iter()
+                .any(|cap| cap == "smtp_notifications")
+        );
+        let admin = Caller::User {
+            username: "admin1".into(),
+            uid: 1000,
+            role: UserRole::Admin,
+        };
+        let alice = Caller::User {
+            username: "alice".into(),
+            uid: 1001,
+            role: UserRole::User,
+        };
+        server
+            .handle_as(
+                &admin,
+                Request::UserAdd {
+                    username: "admin1".into(),
+                    role: UserRole::Admin,
+                    email: Some("admin@lab.edu".into()),
+                    default_mail_events: vec![],
+                },
+            )
+            .unwrap();
+        server
+            .handle_as(
+                &admin,
+                Request::UserAdd {
+                    username: "alice".into(),
+                    role: UserRole::User,
+                    email: Some("alice@lab.edu".into()),
+                    default_mail_events: vec!["begin".into(), "end".into(), "fail".into()],
+                },
+            )
+            .unwrap();
+        // Domain restriction enforced on self-update.
+        assert!(
+            server
+                .handle_as(
+                    &alice,
+                    Request::UserUpdateSelf {
+                        email: Some("alice@external.org".into()),
+                        clear_email: false,
+                        default_mail_events: None,
+                    },
+                )
+                .is_err()
+        );
+
+        let Response::Submitted { task, .. } = server
+            .handle_as(
+                &alice,
+                Request::Submit {
+                    request_id: None,
+                    spec: spec("notify-job", 1),
+                },
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let claimed = poll_assignment(&server).unwrap().task;
+        // Begin notification enqueued for alice.
+        let notifs = server.store.list_notifications().unwrap();
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].event_kind, "begin");
+        assert_eq!(notifs[0].recipient, "alice@lab.edu");
+
+        // Lease expiry enqueues quarantine alerts for admin@lab.edu and ops@lab.edu.
+        let expired = server
+            .store
+            .reap_expired(crate::now_seconds() + 100)
+            .unwrap();
+        server.notify_quarantine(&expired).unwrap();
+        // Re-running notify_quarantine deduplicates cleanly.
+        server.notify_quarantine(&expired).unwrap();
+        let notifs = server.store.list_notifications().unwrap();
+        assert_eq!(notifs.len(), 3);
+        assert_eq!(
+            notifs
+                .iter()
+                .filter(|n| n.event_kind == "quarantine")
+                .count(),
+            2
+        );
+
+        // Complete task -> enqueues 'end' notification; duplicate complete does not re-enqueue.
+        let result = TaskResult {
+            id: task.id,
+            state: TaskState::Done,
+            exit_code: Some(0),
+            error: None,
+            attempt: claimed.attempt,
+            lease_id: claimed.lease_id.clone(),
+        };
+        server.complete(&result).unwrap();
+        server.complete(&result).unwrap();
+        let notifs = server.store.list_notifications().unwrap();
+        assert_eq!(notifs.len(), 4);
+        assert_eq!(notifs[3].event_kind, "end");
+
+        // Exercise outbox processor: first delivery fails -> scheduled for retry, then succeeds.
+        let mut limiter = crate::mailer::RateLimiter::default();
+        let now = crate::now_seconds() + 1;
+        let mut first_fail = true;
+        let processed =
+            crate::mailer::process_due_batch(&server.store, now, 20, &mut limiter, |_notif| {
+                let fail = first_fail;
+                first_fail = false;
+                async move {
+                    if fail {
+                        anyhow::bail!("transient smtp timeout");
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(processed, 4);
+        let after = server.store.list_notifications().unwrap();
+        assert_eq!(after[0].status, "pending");
+        assert_eq!(after[0].attempts, 1);
+        assert_eq!(after[1].status, "sent");
+        assert_eq!(after[2].status, "sent");
+        assert_eq!(after[3].status, "sent");
+
+        // Retry after backoff succeeds.
+        let processed = crate::mailer::process_due_batch(
+            &server.store,
+            after[0].next_retry_at,
+            20,
+            &mut limiter,
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(server.store.list_notifications().unwrap()[0].status, "sent");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bootstrap_admin_adding_another_user_does_not_lock_themselves_out() {
+        let (server, root) = test_server("bootstrap-admin");
+        let caller = Caller::User {
+            username: "founder".into(),
+            uid: 1000,
+            role: UserRole::Admin,
+        };
+        server
+            .handle_as(
+                &caller,
+                Request::UserAdd {
+                    username: "alice".into(),
+                    role: UserRole::User,
+                    email: None,
+                    default_mail_events: vec![],
+                },
+            )
+            .unwrap();
+        let founder = server.store.get_user("founder").unwrap().unwrap();
+        assert_eq!(founder.role, UserRole::Admin);
+        assert!(founder.enabled);
+        let alice = server.store.get_user("alice").unwrap().unwrap();
+        assert_eq!(alice.role, UserRole::User);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PeerKind {
+    Unix(u32),
+    Tcp,
+}
+
+fn parse_socket_mode() -> Result<u32> {
+    let raw = match std::env::var("TRI_SOCKET_MODE") {
+        Ok(val) if !val.trim().is_empty() => val,
+        _ => return Ok(0o600),
+    };
+    let trimmed = raw.trim().trim_start_matches("0o");
+    let mode = u32::from_str_radix(trimmed, 8)
+        .with_context(|| format!("invalid octal TRI_SOCKET_MODE {raw:?}"))?;
+    anyhow::ensure!(mode <= 0o777, "TRI_SOCKET_MODE must be <= 0777");
+    Ok(mode)
+}
+
+fn resolve_uid_username(uid: u32) -> Result<String> {
+    let mut buf_len = 1024usize;
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        anyhow::ensure!(rc == 0, "getpwuid_r({uid}) failed with errno {rc}");
+        anyhow::ensure!(!result.is_null(), "unknown system uid {uid}");
+        let pwd = unsafe { pwd.assume_init() };
+        let cstr = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
+        return Ok(cstr.to_string_lossy().into_owned());
+    }
 }
 
 async fn handle_stream<S>(
     server: Server,
     stream: S,
-    require_auth: bool,
+    peer: PeerKind,
     expected_token: Option<String>,
 ) -> Result<()>
 where
@@ -1059,18 +2285,32 @@ where
         .await?;
         return Ok(());
     }
-    if require_auth && expected_token.as_deref() != auth_token.as_deref() {
-        write_response(
-            &mut writer,
-            &Response::Error("authentication failed".into()),
-        )
-        .await?;
-        return Ok(());
-    }
-    let mut server_capabilities = capabilities();
-    if expected_token.is_some() {
-        server_capabilities.push("tcp_auth_token".into());
-    }
+    let caller = match peer {
+        PeerKind::Tcp => {
+            if let Some(expected) = expected_token.as_deref()
+                && !constant_time_eq(
+                    expected.as_bytes(),
+                    auth_token.as_deref().unwrap_or("").as_bytes(),
+                )
+            {
+                write_response(
+                    &mut writer,
+                    &Response::Error("authentication failed".into()),
+                )
+                .await?;
+                return Ok(());
+            }
+            Caller::Node
+        }
+        PeerKind::Unix(uid) => match server.authenticate_unix_uid(uid) {
+            Ok(caller) => caller,
+            Err(error) => {
+                write_response(&mut writer, &Response::Error(error.to_string())).await?;
+                return Ok(());
+            }
+        },
+    };
+    let server_capabilities = server.server_capabilities(expected_token.is_some());
     write_response(
         &mut writer,
         &Response::Hello {
@@ -1080,13 +2320,32 @@ where
     )
     .await?;
     while let Some(request) = read_request(&mut reader).await? {
-        let response = match server.handle(request) {
-            Ok(response) => response,
-            Err(error) => Response::Error(error.to_string()),
+        let response = match request {
+            Request::UserTestMail { recipient } => {
+                match server.handle_test_mail(&caller, recipient).await {
+                    Ok(response) => response,
+                    Err(error) => Response::Error(error.to_string()),
+                }
+            }
+            other => match server.handle_as(&caller, other) {
+                Ok(response) => response,
+                Err(error) => Response::Error(error.to_string()),
+            },
         };
         write_response(&mut writer, &response).await?;
     }
     Ok(())
+}
+
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const STREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= (a ^ b) as usize;
+    }
+    diff == 0
 }
 
 async fn read_request<R>(reader: &mut BufReader<R>) -> Result<Option<Request>>
@@ -1094,10 +2353,31 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        let mut buf = Vec::new();
+        let mut found_newline = false;
+        while !found_newline {
+            let available = tokio::time::timeout(STREAM_READ_TIMEOUT, reader.fill_buf())
+                .await
+                .context("request read timed out")??;
+            if available.is_empty() {
+                break;
+            }
+            let (take, hit_newline) = match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (available.len(), false),
+            };
+            anyhow::ensure!(
+                buf.len() + take <= MAX_REQUEST_BYTES,
+                "request exceeds maximum size of {MAX_REQUEST_BYTES} bytes"
+            );
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            found_newline = hit_newline;
+        }
+        if buf.is_empty() {
             return Ok(None);
         }
+        let line = std::str::from_utf8(&buf).context("request is not valid UTF-8")?;
         if line.trim().is_empty() {
             continue;
         }

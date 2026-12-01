@@ -1,4 +1,5 @@
 pub mod client;
+pub mod mailer;
 pub mod model;
 pub mod output;
 pub mod protocol;
@@ -57,9 +58,10 @@ pub fn command_to_string(command: &[String]) -> String {
 }
 
 fn shell_escape(value: &str) -> String {
-    if value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"-._/:=@+".contains(&b))
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._/:=@+".contains(&b))
     {
         value.to_owned()
     } else {

@@ -28,7 +28,8 @@ as root with `--task-user ACCOUNT --check` and representative queue tasks.
 | --- | --- |
 | `src/bin/` | CLI entry points, server launcher, and compute client |
 | `src/server.rs` | Request handling and scheduling |
-| `src/store.rs` | SQLite persistence, attempts, and leases |
+| `src/store.rs` | SQLite persistence, users, notifications outbox, attempts, and leases |
+| `src/mailer.rs` | SMTP transport, email formatting, rate limiting, and outbox worker |
 | `src/model.rs`, `src/protocol.rs` | Shared types and wire protocol |
 | `src/client.rs` | Connections and protocol exchange |
 | `src/output.rs`, `src/tui.rs` | Command output and dashboard |

@@ -9,16 +9,27 @@ See the [usage guide](usage.md) for examples and the
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, or `/tmp/tri.sock` if unset | Server Unix socket; preferred CLI connection |
-| `TRI_SERVER_ADDR` | `127.0.0.1:7400` | Server TCP bind address; TCP destination for clients and CLI fallback |
-| `TRI_AUTH_TOKEN` | Unset | Shared token for TCP authentication |
+| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, or `/tmp/tri.sock` if unset | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
+| `TRI_SOCKET_MODE` | `0600` | Octal permission mode for the server Unix socket (e.g. `0666` or `0660` for multi-user) |
+| `TRI_SERVER_ADDR` | `127.0.0.1:7400` | Server TCP bind address and destination for compute clients |
+| `TRI_NODE_TOKEN` | Unset (falls back to `TRI_AUTH_TOKEN`) | Shared token for compute-node TCP authentication |
+| `TRI_ADMINS` | Unset | Comma-separated usernames bootstrapped as enabled `admin` users on server startup |
+| `TRI_SMTP_HOST` | Unset | SMTP server host; unset disables email notifications |
+| `TRI_SMTP_PORT` | `587` (`465` for `smtps`, `25` for `none`) | SMTP server port |
+| `TRI_SMTP_TLS` | `starttls` | SMTP transport security: `starttls`, `smtps`, or `none` |
+| `TRI_SMTP_USER` / `TRI_SMTP_PASS` | Unset | Optional SMTP credentials |
+| `TRI_SMTP_FROM` | `TRI_SMTP_USER` | Sender mailbox (e.g. `TriQueue <tri@example.com>`) |
+| `TRI_ADMIN_EMAILS` | Unset | Optional extra comma-separated emails receiving node quarantine alerts |
+| `TRI_MAIL_ALLOWED_DOMAINS` | Unset | Optional comma-separated domain allowlist for user email addresses |
+| `TRI_MAIL_RATE_LIMIT` | `20` | Maximum emails sent per recipient per minute |
 | `TRI_DATA_DIR` | `./data` | Server data directory and fallback log base |
 | `TRI_DB` | `TRI_DATA_DIR/tri.db` | SQLite database path |
 | `RUST_LOG` | `tri=info` | Logging filter for server and compute client |
 
-Use absolute paths for persistent services. The compute client always uses
-TCP. CLI tools use the Unix socket when it exists and otherwise try TCP.
-Unix-socket requests do not require the authentication token.
+Use absolute paths for persistent services. Compute clients connect over TCP
+and can only issue node RPCs (`Register`, `Reconcile`, `Heartbeat`, `Poll`,
+`Complete`). CLI tools connect over the local server Unix socket and
+authenticate via kernel peer credentials (`SO_PEERCRED`).
 
 ### Compute client
 
@@ -27,7 +38,10 @@ Command-line flags override their corresponding environment variables.
 | Variable | Flag | Default |
 | --- | --- | --- |
 | `TRI_NODE` | `--name` | Required, except with `--check` |
-| `TRI_TASK_USER` | `--task-user` | Unset: user manager; set: root client with system units running as this non-root account |
+| `TRI_TASK_USER` | `--task-user` | Unset: user manager; set: root client with system units running as this single non-root account |
+| `TRI_ALLOW_USERS` | `--allow-users` | Comma-separated non-root accounts allowed on a root multi-user compute node |
+| `TRI_ALLOW_GROUP` | `--allow-group` | Linux group whose non-root members are allowed on a root multi-user compute node |
+| `TRI_CHECK_USER` | `--check-user` | Non-root account used for `--check` and startup enforcement probes in multi-user mode |
 | `TRI_NODE_ADDRESS` | `--address` | `unknown` (informational node address) |
 | `TRI_NODE_CPUS` | `--cpus` | `1` |
 | `TRI_NODE_MEMORY` | `--memory` | `1G` |
@@ -74,8 +88,8 @@ not recorded.
 
 ## JSON output and workflow integration
 
-`tri_sub`, `tri_ls`, `tri_stat`, `tri_node`, `tri_del`, and `tri_clean` support
-`--json`. `tri_log` emits task output without a JSON wrapper.
+`tri_sub`, `tri_ls`, `tri_stat`, `tri_node`, `tri_del`, `tri_clean`, and `tri_user`
+support `--json`. `tri_log` emits task output without a JSON wrapper.
 
 | Command | JSON result |
 | --- | --- |
@@ -88,14 +102,18 @@ not recorded.
 | `tri_del ID --json` | Updated task object |
 | `tri_node --json` | Array of node objects |
 | `tri_clean --json` | Object with `removed` count |
+| `tri_user [me\|add\|set-*\|enable\|disable] --json` | One user object |
+| `tri_user list --json` | Array of user objects |
+| `tri_user test-mail --json` | Object with delivery `message` |
 
-Task objects include `id`, `spec`, `state`, `node`, resource assignments,
+Task objects include `id`, `owner`, `spec`, `state`, `node`, resource assignments,
 `attempt`, `lease_id`, `lease_expires_at`, timestamps, `exit_code`, `error`,
-`stdout_path`, `stderr_path`, `external_id`, `cancel_confirmed`, and
-`completion_reason`, and `recovery_pending`. `spec` contains the submitted command and resource
-requirements. Node objects report capacities, reservations, running tasks,
-online status, `quarantined`, and capabilities. `tri_node` displays quarantined
-nodes as `hold`; `tri_top` labels them `quarantined`. They receive no new tasks.
+`stdout_path`, `stderr_path`, `external_id`, `cancel_confirmed`,
+`completion_reason`, and `recovery_pending`. `spec` contains the submitted command,
+resource requirements, and `mail_events`. Node objects report capacities,
+reservations, running tasks, online status, `quarantined`, and capabilities.
+`tri_node` displays quarantined nodes as `hold`; `tri_top` labels them
+`quarantined`. They receive no new tasks.
 
 Handled request errors in JSON mode return an `error` object with `code`,
 `message`, and `retryable`, and exit with status 1. Argument parsing and local
@@ -248,17 +266,20 @@ also removes its history and submission receipts.
 
 ## Protocol compatibility
 
-This release uses protocol version **2**. Back up the SQLite database with its
+This release uses protocol version **3**. Back up the SQLite database with its
 SQLite backup mechanism (or stop the server before copying the database and
 WAL files). Upgrade the server, all clients, and CLI tools together. Version 1
-clients cannot renew leases against a version 2 server; a partial upgrade can
-leave nodes quarantined. Database migration happens automatically on startup.
-Do not roll back only the server binary against the migrated database.
+and version 2 clients cannot renew leases against a version 3 server; a partial
+upgrade can leave nodes quarantined. Database migration happens automatically on
+startup. Do not roll back only the server binary against the migrated database.
 
 Every connection starts with a `Hello` exchange that checks the protocol
 version and returns server capabilities. A version mismatch produces an
 explicit error. Capability names cover features such as submission
-idempotency, dependencies, reconciliation, and cancellation confirmation.
+idempotency, dependencies, reconciliation, cancellation confirmation,
+`multi_user`, and dynamically advertised `smtp_notifications` (when SMTP is
+configured) and `tcp_auth_token` (when `TRI_NODE_TOKEN`/`TRI_AUTH_TOKEN` is
+configured).
 
 The wire types are defined in [`src/protocol.rs`](../src/protocol.rs), task and
 node fields in [`src/model.rs`](../src/model.rs), and CLI JSON formatting in

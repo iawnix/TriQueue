@@ -28,22 +28,56 @@ struct App {
     nodes: Vec<NodeInfo>,
     selected: usize,
     message: String,
+    current_user: Option<String>,
+    mine_only: bool,
 }
 
 impl App {
     async fn refresh(&mut self) {
-        if let Ok(Response::Tasks(mut tasks)) = client::local(&Request::List { state: None }).await
+        let mut error_message = None;
+        if self.current_user.is_none()
+            && let Ok(Response::User(user)) = client::local(&Request::UserWhoami).await
         {
-            tasks.sort_by(|left, right| {
-                state_rank(&left.state)
-                    .cmp(&state_rank(&right.state))
-                    .then_with(|| right.id.cmp(&left.id))
-            });
-            self.tasks = tasks;
+            self.current_user = Some(user.username);
         }
-        if let Ok(Response::Nodes(nodes)) = client::local(&Request::Nodes).await {
-            self.nodes = nodes;
-            self.nodes.sort_by(|left, right| left.name.cmp(&right.name));
+        match client::local(&Request::List {
+            state: None,
+            owner: None,
+            mine: self.mine_only,
+        })
+        .await
+        {
+            Ok(Response::Tasks(mut tasks)) => {
+                tasks.sort_by(|left, right| {
+                    state_rank(&left.state)
+                        .cmp(&state_rank(&right.state))
+                        .then_with(|| right.id.cmp(&left.id))
+                });
+                self.tasks = tasks;
+            }
+            Ok(_) => error_message = Some("unexpected task list response".into()),
+            Err(error) => error_message = Some(format!("refresh failed: {error}")),
+        }
+        match client::local(&Request::Nodes).await {
+            Ok(Response::Nodes(nodes)) => {
+                self.nodes = nodes;
+                self.nodes.sort_by(|left, right| left.name.cmp(&right.name));
+            }
+            Ok(_) => {
+                if error_message.is_none() {
+                    error_message = Some("unexpected node list response".into());
+                }
+            }
+            Err(error) => {
+                if error_message.is_none() {
+                    error_message = Some(format!("refresh failed: {error}"));
+                }
+            }
+        }
+        if let Some(message) = error_message {
+            self.message = message;
+        } else if self.message == "connecting" || self.message.starts_with("refresh failed:") {
+            self.message = "connected".into();
         }
         if self.selected >= self.tasks.len() {
             self.selected = self.tasks.len().saturating_sub(1);
@@ -55,29 +89,71 @@ impl App {
     }
 }
 
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut out = stdout();
+        if let Err(error) = execute!(out, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(error.into());
+        }
+        let backend = CrosstermBackend::new(out);
+        match Terminal::new(backend) {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(error) => {
+                let _ = disable_raw_mode();
+                let _ = execute!(stdout(), LeaveAlternateScreen);
+                Err(error.into())
+            }
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = self.terminal.show_cursor();
+    }
+}
+
 pub async fn run() -> Result<()> {
-    enable_raw_mode()?;
-    let mut out = stdout();
-    execute!(out, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(out);
-    let mut terminal = Terminal::new(backend)?;
+    let mut guard = TerminalGuard::enter()?;
     let mut app = App {
         tasks: Vec::new(),
         nodes: Vec::new(),
         selected: 0,
         message: "connecting".into(),
+        current_user: None,
+        mine_only: false,
     };
     app.refresh().await;
-    let result = loop {
-        terminal.draw(|frame| draw(frame, &app))?;
+    loop {
+        guard.terminal.draw(|frame| draw(frame, &app))?;
         if event::poll(Duration::from_millis(800))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                     KeyCode::Char('r') => app.refresh().await,
+                    KeyCode::Char('m') => {
+                        app.mine_only = !app.mine_only;
+                        app.message = if app.mine_only {
+                            format!(
+                                "filter: mine ({})",
+                                app.current_user.as_deref().unwrap_or("unknown")
+                            )
+                        } else {
+                            "filter: all users".into()
+                        };
+                        app.refresh().await;
+                    }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if !app.tasks.is_empty() {
                             app.selected = (app.selected + 1).min(app.tasks.len() - 1);
@@ -105,11 +181,7 @@ pub async fn run() -> Result<()> {
         } else {
             app.refresh().await;
         }
-    };
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    result
+    }
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
@@ -314,6 +386,7 @@ fn draw_tasks(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let rows = app.tasks.iter().map(|task| {
         Row::new(vec![
             Cell::from(task.id.to_string()).style(Style::default().fg(MUTED)),
+            Cell::from(task.owner.clone().unwrap_or_else(|| "--".into())),
             Cell::from(state_label(&task.state)).style(task_style(&task.state)),
             Cell::from(task.node.clone().unwrap_or_else(|| "--".into())),
             Cell::from(task.spec.requested_cpu.to_string()),
@@ -328,11 +401,20 @@ fn draw_tasks(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     });
     let mut state = TableState::default();
     state.select((!app.tasks.is_empty()).then_some(app.selected));
+    let queue_title = if app.mine_only {
+        format!(
+            " QUEUE (MINE: {}) ",
+            app.current_user.as_deref().unwrap_or("--")
+        )
+    } else {
+        " QUEUE (ALL) ".to_owned()
+    };
     let table = Table::new(
         rows,
         [
             Constraint::Length(6),
-            Constraint::Length(9),
+            Constraint::Length(10),
+            Constraint::Length(11),
             Constraint::Length(8),
             Constraint::Length(5),
             Constraint::Length(5),
@@ -343,7 +425,7 @@ fn draw_tasks(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     )
     .header(
         Row::new(vec![
-            "ID", "STATE", "NODE", "CPU", "GPU", "MEM", "TIME", "JOB",
+            "ID", "USER", "STATE", "NODE", "CPU", "GPU", "MEM", "TIME", "JOB",
         ])
         .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD)),
     )
@@ -359,7 +441,7 @@ fn draw_tasks(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             .borders(Borders::TOP)
             .border_style(Style::default().fg(MUTED))
             .title(Span::styled(
-                " QUEUE ",
+                queue_title,
                 Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             )),
     );
@@ -393,6 +475,11 @@ fn draw_footer(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
             ),
             Span::styled("cancel", Style::default().fg(MUTED)),
+            Span::styled(
+                "   m ",
+                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("mine/all", Style::default().fg(MUTED)),
             Span::styled(
                 "   r ",
                 Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),

@@ -13,6 +13,12 @@ struct Args {
     external_id: Option<String>,
     #[arg(long, help = "limit the queue view to one state")]
     state: Option<String>,
+    /// Limit the queue view to tasks submitted by the current user.
+    #[arg(long, conflicts_with_all = ["id", "external_id", "user"])]
+    mine: bool,
+    /// Limit the queue view to tasks submitted by USERNAME.
+    #[arg(long, value_name = "USERNAME", conflicts_with_all = ["id", "external_id"])]
+    user: Option<String>,
     /// Show durable execution attempts (use a numeric task ID).
     #[arg(long, requires = "id", conflicts_with_all = ["state", "confirm_stopped"])]
     history: bool,
@@ -52,7 +58,11 @@ async fn main() -> Result<()> {
         match (args.id, args.external_id) {
             (Some(id), None) => Request::Get { id },
             (None, Some(external_id)) => Request::GetExternal { external_id },
-            (None, None) => Request::List { state: args.state },
+            (None, None) => Request::List {
+                state: args.state,
+                owner: args.user,
+                mine: args.mine,
+            },
             (Some(_), Some(_)) => bail!("provide either an id or --external-id, not both"),
         }
     };

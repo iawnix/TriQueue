@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use tri::client;
-use tri::model::TaskSpec;
+use tri::model::{TaskSpec, parse_mail_events};
 use tri::protocol::{Request, Response};
 use tri::{command_to_string, parse_bytes, required_command};
 
@@ -15,7 +15,7 @@ struct Args {
     name: Option<String>,
     #[arg(long)]
     cpu: Option<u32>,
-    #[arg(long, value_parser = parse_bytes, help = "memory reservation and limit (default: 1G)")]
+    #[arg(long, value_parser = parse_mem, help = "memory reservation and limit (default: 1G)")]
     mem: Option<u64>,
     #[arg(long)]
     gpu: Option<u32>,
@@ -29,6 +29,12 @@ struct Args {
     request_id: Option<String>,
     #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
     timeout: Option<u64>,
+    #[arg(
+        long = "mail-type",
+        value_name = "EVENTS",
+        help = "email notification events: none, all, or comma-separated begin,end,fail,cancel"
+    )]
+    mail_type: Option<String>,
     #[arg(long = "after", value_name = "ID")]
     after: Vec<i64>,
     /// Maximum executions, including explicit retries after a confirmed stop.
@@ -81,6 +87,18 @@ fn parse_env(value: &str) -> Result<(String, String), String> {
         .ok_or_else(|| "environment values must use KEY=VALUE".into())
 }
 
+fn validate_mem(bytes: u64) -> Result<u64> {
+    let page = tri::resources::page_size();
+    if bytes > 0 && bytes < page {
+        bail!("memory limit must be at least {page} bytes (one page), or 0 for the default");
+    }
+    Ok(bytes)
+}
+
+fn parse_mem(value: &str) -> Result<u64> {
+    validate_mem(parse_bytes(value)?)
+}
+
 fn parse_bool(value: &str) -> Result<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -100,6 +118,7 @@ struct ScriptMetadata {
     output: Option<String>,
     error: Option<String>,
     timeout: Option<u64>,
+    mail_events: Option<Vec<String>>,
 }
 
 fn parse_script_metadata(path: &Path) -> Result<ScriptMetadata> {
@@ -134,7 +153,7 @@ fn parse_script_metadata(path: &Path) -> Result<ScriptMetadata> {
                 }
                 metadata.cpu = Some(cpu);
             }
-            "tri_mem" => metadata.mem = Some(parse_bytes(value)?),
+            "tri_mem" => metadata.mem = Some(parse_mem(value)?),
             "tri_gpu" | "tri_gpus" => {
                 let gpu = value
                     .parse::<u32>()
@@ -152,6 +171,9 @@ fn parse_script_metadata(path: &Path) -> Result<ScriptMetadata> {
                         .map_err(|error| anyhow::anyhow!("invalid tri_timeout: {error}"))?,
                 )
             }
+            "tri_mail_type" | "tri_mail" => {
+                metadata.mail_events = Some(parse_mail_events(value)?);
+            }
             _ => {}
         }
     }
@@ -159,30 +181,95 @@ fn parse_script_metadata(path: &Path) -> Result<ScriptMetadata> {
     Ok(metadata)
 }
 
+fn is_shell_shebang(line: &str) -> bool {
+    let rest = line.trim_start_matches("#!").trim();
+    let mut parts = rest.split_whitespace();
+    let Some(interp) = parts.next() else {
+        return false;
+    };
+    let basename = Path::new(interp)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let shell = if basename == "env" {
+        parts
+            .find(|arg| !arg.starts_with('-') && !arg.contains('='))
+            .and_then(|arg| Path::new(arg).file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+    } else {
+        basename
+    };
+    matches!(shell, "sh" | "bash")
+}
+
+fn has_tri_header(text: &str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("#!") {
+            continue;
+        }
+        if !trimmed.starts_with('#') {
+            break;
+        }
+        let comment = trimmed.trim_start_matches('#').trim();
+        if let Some((key, _)) = comment.split_once(':').or_else(|| comment.split_once('='))
+            && key.trim().to_ascii_lowercase().starts_with("tri_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn script_path(command: &[String]) -> Result<Option<PathBuf>> {
     let Some(candidate) = command.first() else {
         return Ok(None);
     };
     let path = Path::new(candidate);
-    if path.is_file() {
-        // An explicit executable path is still a command. Do not read ELF
-        // binaries as UTF-8 metadata or wrap them in bash.
-        let mut file =
-            fs::File::open(path).with_context(|| format!("opening command {}", path.display()))?;
-        let mut magic = [0; 4];
-        match file.read_exact(&mut magic) {
-            Ok(()) if magic == *b"\x7fELF" => return Ok(None),
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let has_path_sep = candidate.contains('/');
+    let has_shell_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "sh" | "bash"));
+    let mut file =
+        fs::File::open(path).with_context(|| format!("opening command {}", path.display()))?;
+    let mut header = vec![0u8; 4096];
+    let mut total = 0;
+    while total < header.len() {
+        match file.read(&mut header[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => return Err(error).context("reading command header"),
         }
-        if path.is_absolute() {
-            Ok(Some(path.to_path_buf()))
-        } else {
-            Ok(Some(std::env::current_dir()?.join(path)))
-        }
+    }
+    header.truncate(total);
+    // Do not treat ELF or binary files as Bash job scripts.
+    if header.starts_with(b"\x7fELF") || header.contains(&0) {
+        return Ok(None);
+    }
+    let Ok(text) = std::str::from_utf8(&header) else {
+        return Ok(None);
+    };
+    if let Some(first_line) = text.lines().next()
+        && first_line.starts_with("#!")
+        && !is_shell_shebang(first_line)
+    {
+        return Ok(None);
+    }
+    // Avoid hijacking bare $PATH command names (e.g. `test`, `make`) when an
+    // unrelated file with the same name happens to exist in the working directory.
+    if !has_path_sep && !has_shell_ext && !has_tri_header(text) {
+        return Ok(None);
+    }
+    if path.is_absolute() {
+        Ok(Some(path.to_path_buf()))
     } else {
-        Ok(None)
+        Ok(Some(std::env::current_dir()?.join(path)))
     }
 }
 
@@ -190,6 +277,29 @@ fn script_path(command: &[String]) -> Result<Option<PathBuf>> {
 async fn main() -> Result<()> {
     let args = Args::parse();
     required_command(&args.command)?;
+
+    let chdir = args
+        .chdir
+        .map(|dir| {
+            let path = PathBuf::from(&dir);
+            if path.is_absolute() {
+                Ok(dir)
+            } else {
+                Ok::<_, anyhow::Error>(
+                    std::env::current_dir()?
+                        .join(path)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        })
+        .transpose()?;
+
+    let cli_mail_events = args
+        .mail_type
+        .as_deref()
+        .map(parse_mail_events)
+        .transpose()?;
 
     let script = script_path(&args.command)?;
     let (
@@ -203,6 +313,7 @@ async fn main() -> Result<()> {
         output,
         error,
         timeout,
+        mail_events,
         command,
     ) = if let Some(script_path) = script {
         let metadata = parse_script_metadata(&script_path)?;
@@ -228,10 +339,11 @@ async fn main() -> Result<()> {
             args.gpu.or(metadata.gpu).unwrap_or(0),
             args.scratch_cwd.or(metadata.scratch_cwd).unwrap_or(false),
             args.node.or(metadata.node),
-            args.chdir.or(script_cwd),
+            chdir.or(script_cwd),
             args.output.or(metadata.output),
             args.error.or(metadata.error),
             args.timeout.or(metadata.timeout),
+            cli_mail_events.or(metadata.mail_events),
             command,
         )
     } else {
@@ -245,10 +357,11 @@ async fn main() -> Result<()> {
             args.gpu.unwrap_or(0),
             args.scratch_cwd.unwrap_or(false),
             args.node,
-            args.chdir.or(submit_cwd),
+            chdir.or(submit_cwd),
             args.output,
             args.error,
             args.timeout,
+            cli_mail_events,
             args.command,
         )
     };
@@ -272,6 +385,7 @@ async fn main() -> Result<()> {
             error_path: error,
             depends_on: args.after,
             max_attempts: args.max_attempts,
+            mail_events,
         },
     })
     .await
@@ -322,5 +436,37 @@ mod tests {
         assert_eq!(metadata.cpu, Some(2));
         assert_eq!(metadata.mem, Some(64 << 20));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn non_shell_scripts_and_subpage_memory_are_handled_correctly() {
+        let py_path =
+            std::env::temp_dir().join(format!("tri-sub-python-{}.py", std::process::id()));
+        fs::write(&py_path, "#!/usr/bin/env python3\nprint('hello')\n").unwrap();
+        assert!(
+            script_path(&[py_path.to_string_lossy().into_owned()])
+                .unwrap()
+                .is_none(),
+            "python scripts must not be wrapped in bash"
+        );
+        fs::remove_file(py_path).unwrap();
+
+        let env_bash =
+            std::env::temp_dir().join(format!("tri-sub-env-bash-{}.sh", std::process::id()));
+        fs::write(&env_bash, "#!/usr/bin/env bash\necho ok\n").unwrap();
+        assert_eq!(
+            script_path(&[env_bash.to_string_lossy().into_owned()])
+                .unwrap()
+                .unwrap(),
+            env_bash
+        );
+        fs::remove_file(env_bash).unwrap();
+
+        assert!(parse_mem("1K").is_err());
+        assert_eq!(parse_mem("0").unwrap(), 0);
+        assert_eq!(
+            parse_mem(&tri::resources::page_size().to_string()).unwrap(),
+            tri::resources::page_size()
+        );
     }
 }

@@ -4,16 +4,45 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 
+fn node_auth_token() -> Option<String> {
+    std::env::var("TRI_NODE_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .or_else(|| {
+            std::env::var("TRI_AUTH_TOKEN")
+                .ok()
+                .filter(|token| !token.trim().is_empty())
+        })
+}
+
 pub async fn local(request: &Request) -> Result<Response> {
-    let socket = socket_path();
-    if socket.exists() {
-        let stream = UnixStream::connect(&socket)
-            .await
-            .with_context(|| format!("connecting to {}", socket.display()))?;
-        exchange(stream, request).await
+    let socket = if std::env::var_os("TRI_SOCKET").is_some() {
+        socket_path()
     } else {
-        tcp(request).await
-    }
+        let preferred = socket_path();
+        if preferred.exists() {
+            preferred
+        } else {
+            let system_socket = std::path::PathBuf::from("/run/tri/server.sock");
+            if system_socket.exists() {
+                system_socket
+            } else {
+                preferred
+            }
+        }
+    };
+    let stream = UnixStream::connect(&socket).await.with_context(|| {
+        format!(
+            "connecting to {} (CLI commands require the local tri-server Unix socket)",
+            socket.display()
+        )
+    })?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        exchange_with_token(stream, request, None),
+    )
+    .await
+    .context("server request timed out after 20 seconds")?
 }
 
 pub async fn tcp(request: &Request) -> Result<Response> {
@@ -22,19 +51,30 @@ pub async fn tcp(request: &Request) -> Result<Response> {
         let stream = TcpStream::connect(&addr)
             .await
             .with_context(|| format!("connecting to {addr}"))?;
-        exchange(stream, request).await
+        exchange_with_token(stream, request, node_auth_token()).await
     })
     .await
     .context("server request timed out after 5 seconds")?
 }
 
-pub async fn exchange<S>(mut stream: S, request: &Request) -> Result<Response>
+pub async fn exchange<S>(stream: S, request: &Request) -> Result<Response>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    exchange_with_token(stream, request, node_auth_token()).await
+}
+
+pub async fn exchange_with_token<S>(
+    mut stream: S,
+    request: &Request,
+    auth_token: Option<String>,
+) -> Result<Response>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let hello = serde_json::to_string(&Request::Hello {
         protocol_version: PROTOCOL_VERSION,
-        auth_token: std::env::var("TRI_AUTH_TOKEN").ok(),
+        auth_token,
     })? + "\n";
     let message = serde_json::to_string(request)? + "\n";
     stream.write_all(hello.as_bytes()).await?;
@@ -42,16 +82,18 @@ where
     stream.flush().await?;
     let mut reader = BufReader::new(stream);
     let response = read_response(&mut reader).await?;
-    let Response::Hello {
-        protocol_version, ..
-    } = response
-    else {
-        anyhow::bail!("server did not return a protocol hello")
-    };
-    anyhow::ensure!(
-        protocol_version == PROTOCOL_VERSION,
-        "protocol version mismatch: server={protocol_version}, client={PROTOCOL_VERSION}"
-    );
+    match response {
+        Response::Hello {
+            protocol_version, ..
+        } => {
+            anyhow::ensure!(
+                protocol_version == PROTOCOL_VERSION,
+                "protocol version mismatch: server={protocol_version}, client={PROTOCOL_VERSION}"
+            );
+        }
+        Response::Error(message) => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("server did not return a protocol hello"),
+    }
     let response = read_response(&mut reader).await?;
     if let Response::Error(message) = &response {
         anyhow::bail!("{message}");

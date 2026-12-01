@@ -1,4 +1,4 @@
-use crate::model::{NodeInfo, Task, TaskState};
+use crate::model::{NodeInfo, Task, TaskState, UserInfo, UserRole, format_mail_events};
 use owo_colors::OwoColorize;
 
 pub fn tasks(tasks: &[Task]) {
@@ -7,18 +7,19 @@ pub fn tasks(tasks: &[Task]) {
         return;
     }
     println!(
-        "{:<5} {:<8} {:<7} {:>4}  {:>4}  {:>8}  {:>11}  NAME",
-        "ID", "STATE", "NODE", "CPU", "GPU", "MEM", "TIME"
+        "{:<5} {:<10} {:<9} {:<7} {:>4}  {:>4}  {:>8}  {:>11}  NAME",
+        "ID", "USER", "STATE", "NODE", "CPU", "GPU", "MEM", "TIME"
     );
     println!(
-        "───── ──────── ─────── ────  ────  ────────  ───────────  ──────────────────────────────"
+        "───── ────────── ───────── ─────── ────  ────  ────────  ───────────  ──────────────────────────────"
     );
     for task in tasks {
         let state = colored_state(&task.state);
-        let state_pad = " ".repeat(8usize.saturating_sub(task.state.as_str().len()));
+        let state_pad = " ".repeat(9usize.saturating_sub(task.state.as_str().len()));
         println!(
-            "{:<5} {}{} {:<7} {:>4}  {:>4}  {:>8}  {:>11}  {}",
+            "{:<5} {:<10} {}{} {:<7} {:>4}  {:>4}  {:>8}  {:>11}  {}",
             task.id,
+            task.owner.as_deref().unwrap_or("--"),
             state,
             state_pad,
             task.node.as_deref().unwrap_or("--"),
@@ -33,6 +34,7 @@ pub fn tasks(tasks: &[Task]) {
 
 pub fn task(task: &Task) {
     println!("{}", format!("Task {}", task.id).bold());
+    println!("  owner:   {}", task.owner.as_deref().unwrap_or("--"));
     println!("  state:   {}", colored_state(&task.state));
     if task.state == TaskState::Cancel {
         println!("  cancel confirmed: {}", task.cancel_confirmed);
@@ -58,6 +60,11 @@ pub fn task(task: &Task) {
     println!("  gpus:    {}", task.spec.requested_gpus);
     if let Some(timeout) = task.spec.timeout_seconds {
         println!("  timeout: {timeout}s");
+    }
+    if let Some(mail) = &task.spec.mail_events
+        && !mail.is_empty()
+    {
+        println!("  mail:    {}", format_mail_events(mail));
     }
     if let Some(external_id) = &task.external_id {
         println!("  external: {external_id}");
@@ -213,13 +220,99 @@ pub fn nodes_json(nodes: &[NodeInfo]) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn user(user: &UserInfo) {
+    println!("{}", format!("User {}", user.username).bold());
+    println!(
+        "  role:       {}",
+        match user.role {
+            UserRole::Admin => "admin".cyan().bold().to_string(),
+            UserRole::User => "user".to_string(),
+        }
+    );
+    println!(
+        "  status:     {}",
+        if user.enabled {
+            "enabled".green().to_string()
+        } else {
+            "disabled".red().bold().to_string()
+        }
+    );
+    println!("  email:      {}", user.email.as_deref().unwrap_or("--"));
+    println!(
+        "  mail_type:  {}",
+        format_mail_events(&user.default_mail_events)
+    );
+}
+
+pub fn users(users: &[UserInfo]) {
+    if users.is_empty() {
+        println!("No registered users.");
+        return;
+    }
+    println!(
+        "{:<14} {:<7} {:<9} {:<28} MAIL_TYPE",
+        "USER", "ROLE", "STATUS", "EMAIL"
+    );
+    println!(
+        "────────────── ─────── ───────── ──────────────────────────── ──────────────────────"
+    );
+    for user in users {
+        let status = if user.enabled { "enabled" } else { "disabled" };
+        let colored_status = if user.enabled {
+            status.green().to_string()
+        } else {
+            status.red().bold().to_string()
+        };
+        let pad = " ".repeat(9usize.saturating_sub(status.len()));
+        println!(
+            "{:<14} {:<7} {}{} {:<28} {}",
+            user.username,
+            user.role,
+            colored_status,
+            pad,
+            user.email.as_deref().unwrap_or("--"),
+            format_mail_events(&user.default_mail_events)
+        );
+    }
+}
+
+pub fn user_json(user: &UserInfo) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(user)?);
+    Ok(())
+}
+
+pub fn users_json(users: &[UserInfo]) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(users)?);
+    Ok(())
+}
+
 pub fn json_error(error: &anyhow::Error) -> ! {
     let message = error.to_string();
     let (code, retryable) = if message.starts_with("request_id_reused:") {
         ("request_id_reused", false)
     } else if message.starts_with("external_id_conflict:") {
         ("external_id_conflict", false)
-    } else if message.contains("must be greater than zero") || message.contains("must not be empty")
+    } else if message.starts_with("permission denied:")
+        || message.contains("is not registered")
+        || message.contains("is disabled")
+        || message.contains("root cannot submit")
+        || message.contains("root does not have")
+        || message.contains("authentication failed")
+    {
+        ("permission_denied", false)
+    } else if message.contains("must be greater than zero")
+        || message.contains("must not be empty")
+        || message.contains("must be an absolute path")
+        || message.contains("cannot specify both")
+        || message.contains("cannot demote")
+        || message.contains("cannot disable")
+        || message.contains("already exists")
+        || message.contains("SMTP is not configured")
+        || message.contains("no email configured")
+        || message.contains("invalid email")
+        || message.contains("invalid mail event")
+        || message.contains("invalid role")
+        || message.contains("username")
     {
         ("invalid_request", false)
     } else {

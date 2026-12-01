@@ -49,12 +49,17 @@ path = "src/bin/tri_top.rs"
 name = "tri_clean"
 path = "src/bin/tri_clean.rs"
 
+[[bin]]
+name = "tri_user"
+path = "src/bin/tri_user.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
 comfy-table = "7"
 crossterm = "0.28"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 owo-colors = "4"
 ratatui = "0.29"
 rusqlite = { version = "0.32", features = ["bundled"] }

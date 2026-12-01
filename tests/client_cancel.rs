@@ -65,6 +65,7 @@ fn submit(server: &Server, name: &str) -> Task {
             error_path: None,
             depends_on: vec![],
             max_attempts: 1,
+            mail_events: None,
         })
         .unwrap()
 }
@@ -198,7 +199,9 @@ esac
                         // Lose the first completion response before persisting it.
                         break;
                     }
-                    let response = server.handle(request).unwrap();
+                    let response = server
+                        .handle_as(&tri::server::Caller::Node, request)
+                        .unwrap();
                     if writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).is_err() {
                         break;
                     }
@@ -220,6 +223,7 @@ esac
         .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
         .env("TRI_FIXTURE", &root)
         .env("TRI_SERVER_ADDR", addr.to_string())
+        .env_remove("TRI_NODE_TOKEN")
         .env_remove("TRI_AUTH_TOKEN")
         .env_remove("TRI_TASK_USER")
         .env("TRI_NODE_GPUS", "0")
@@ -562,4 +566,69 @@ fn terminal_result_keeps_reservation_until_unit_stop_finishes() {
         1
     );
     assert_eq!(history.attempts[0].exit_code, Some(0));
+}
+
+#[test]
+fn failed_stop_after_unit_vanishes_preserves_done_completion() {
+    // First stop fails AND unloads the unit; the second stop sees LoadState=not-found.
+    // The client must retain the already-observed Done(0) result instead of overwriting it
+    // with "disappeared; exit status unavailable".
+    let (harness, server, first, second, _) =
+        fixture_with_setup("preserve-done", "1", false, |root, _, _| {
+            let script = r#"#!/bin/sh
+case "$2" in
+show-environment|reset-failed) exit 0;;
+list-units) exit 0;;
+show)
+    if [ -f "$TRI_FIXTURE/show-fail-once" ]; then
+        rm "$TRI_FIXTURE/show-fail-once"
+        exit 1
+    fi
+    if [ -f "$TRI_FIXTURE/$3.stopped" ]; then
+        echo LoadState=not-found
+        exit 4
+    elif [ -f "$TRI_FIXTURE/$3.terminal" ]; then
+        echo LoadState=loaded
+        echo ActiveState=active
+        echo SubState=exited
+        echo Result=success
+        echo ExecMainStatus=0
+    else
+        echo LoadState=loaded
+        echo ActiveState=active
+        echo SubState=running
+    fi;;
+stop)
+    if [ ! -f "$TRI_FIXTURE/stop-failed-once" ]; then
+        touch "$TRI_FIXTURE/stop-failed-once"
+        touch "$TRI_FIXTURE/show-fail-once"
+        touch "$TRI_FIXTURE/$3.stopped"
+        exit 1
+    fi
+    exit 1;;
+*) exit 1;;
+esac
+"#;
+            let path = root.join("systemctl");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        });
+    eventually(|| {
+        harness
+            .root
+            .join(format!("tri-task-{}-1.started", first.id))
+            .exists()
+    });
+    std::fs::write(
+        harness
+            .root
+            .join(format!("tri-task-{}-1.service.terminal", first.id)),
+        "",
+    )
+    .unwrap();
+    eventually(|| server.store.get(first.id).unwrap().unwrap().state == TaskState::Done);
+    let finished = server.store.get(first.id).unwrap().unwrap();
+    assert_eq!(finished.exit_code, Some(0));
+    assert!(finished.error.is_none());
+    eventually(|| server.store.get(second.id).unwrap().unwrap().state == TaskState::Run);
 }

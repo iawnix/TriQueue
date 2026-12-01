@@ -5,7 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# The client manages system units; TRI_TASK_USER selects a non-root job account.
+# The client manages system units.
+# Set TRI_TASK_USER for single-user mode, or TRI_ALLOW_USERS / TRI_ALLOW_GROUP for multi-user mode.
+# Set TRI_NODE_TOKEN to authenticate compute-node TCP connections.
 EnvironmentFile=/etc/tri/client.env
 ExecStart=/usr/local/bin/tri-client
 Restart=on-failure

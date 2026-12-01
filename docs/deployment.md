@@ -45,29 +45,34 @@ using the [source installation instructions](../README.md#install-from-source).
 
 ## Connections and authentication
 
-Set the same nonempty random `TRI_AUTH_TOKEN` in the server and all compute
-clients. Set it in CLI environments too when using TCP. For example, generate
-a token locally with `openssl rand -hex 32`, then place it in the environment
-files described below. Protect those files with mode `600`.
+Set the same nonempty random `TRI_NODE_TOKEN` (legacy `TRI_AUTH_TOKEN` is also
+accepted as a fallback) in the server and all compute clients. For example,
+generate a token locally with `openssl rand -hex 32`, then place it in the
+environment files described below. Protect those files with mode `600`.
 
 Set the server's `TRI_SERVER_ADDR` to its private interface and port, such as
-`192.0.2.10:7400` (replace this documentation address). Clients use that same
-server address. Permit the port only from intended compute nodes and remote
-CLI hosts. The protocol uses plain TCP; use a trusted private network or a
-protected tunnel when traffic crosses an untrusted network.
+`192.0.2.10:7400` (replace this documentation address). Compute clients use that
+same server address. Permit the port only from intended compute nodes. TCP
+accepts compute-node RPCs only and rejects CLI requests. The protocol uses plain
+TCP; use a trusted private network or a protected tunnel when traffic crosses an
+untrusted network.
 
-Unix-socket requests rely on filesystem access rather than the token. Keep
-the socket inside a private runtime directory. If a configured socket exists
-but cannot be opened, CLI tools report an error rather than falling back to TCP.
+CLI tools always connect over the local server Unix socket and authenticate
+automatically via Linux kernel peer credentials (`SO_PEERCRED`). For multi-user
+hosts, deploy `deploy/system/tri-server.service` with `/run/tri/server.sock`,
+`TRI_SOCKET_MODE=0666` (or `0660` with a shared group), and `TRI_ADMINS`, then
+manage accounts with `tri_user`. When `TRI_SOCKET` is unset, CLI tools check
+`$XDG_RUNTIME_DIR/tri/server.sock` and fall back to `/run/tri/server.sock`.
 
 ## System-managed compute client (recommended)
 
 For reliable CPU, memory, and GPU device enforcement, run the compute client
-as a root-owned system service and choose a non-root task account with
-`TRI_TASK_USER`. The client asks the system manager to create task units with
-`User=ACCOUNT`. Calculations, scratch preparation, cleanup, and log writes
-run as that account. The server and CLI can continue running as ordinary users.
-This remains a queue for trusted callers; it is not a multi-user security system.
+as a root-owned system service. Choose a single non-root task account with
+`TRI_TASK_USER`, or enable multi-user execution with `TRI_ALLOW_USERS` /
+`TRI_ALLOW_GROUP` (plus `TRI_CHECK_USER` for `--check`). The client asks the
+system manager to create task units with `User=ACCOUNT`. Calculations, scratch
+preparation, cleanup, and log writes run as that account. On multi-node
+clusters with shared NFS, ensure identical Linux UIDs and GIDs across nodes.
 
 Build and install matching CLI/server binaries first. Build the release client
 on each compute node, then prepare a client environment file as shown in the
@@ -147,7 +152,7 @@ Create `~/.config/tri/server.env`, replacing the address and token:
 
 ```ini
 TRI_SERVER_ADDR=192.0.2.10:7400
-TRI_AUTH_TOKEN=replace-with-your-generated-token
+TRI_NODE_TOKEN=replace-with-your-generated-token
 ```
 
 The server template uses `%t/tri/server.sock` for the socket and
@@ -168,7 +173,7 @@ replace the address, token, resource counts, and scratch path:
 
 ```ini
 TRI_SERVER_ADDR=192.0.2.10:7400
-TRI_AUTH_TOKEN=replace-with-your-generated-token
+TRI_NODE_TOKEN=replace-with-your-generated-token
 TRI_NODE=worker-1
 TRI_NODE_CPUS=4
 TRI_NODE_MEMORY=8G
@@ -252,11 +257,12 @@ longer match. Stopping a client service alone does not necessarily stop its task
 units. To shut down deliberately, stop submitting work and let jobs finish or
 request cancellation and verify confirmation before stopping the services.
 
-Protocol version 2 adds durable execution history and node quarantine. Back up
-the database and update server, compute clients, and CLI tools together;
-version 1 clients cannot renew against the new server. Expired executions keep
-their reservations and quarantine their node until reconciled or confirmed
-stopped. Node registration alone does not clear this quarantine.
+Protocol version 3 adds multi-user RBAC over Unix `SO_PEERCRED`, node-only TCP
+isolation, `tri_user` account management, and asynchronous SMTP notifications.
+Back up the database and update server, compute clients, and CLI tools together;
+version 1 and 2 clients cannot renew against a version 3 server. Expired
+executions keep their reservations and quarantine their node until reconciled or
+confirmed stopped. Node registration alone does not clear this quarantine.
 
 See the [reference](reference.md#leases-and-resource-enforcement) for lease
 expiry, retry behavior, and cancellation migration details.
@@ -265,8 +271,8 @@ expiry, retry behavior, and cancellation migration details.
 
 | Symptom | What to check |
 | --- | --- |
-| CLI cannot connect | Server status, matching `TRI_SOCKET`, or TCP address and firewall when no socket exists |
-| Authentication fails | Identical nonempty `TRI_AUTH_TOKEN` values on both ends of TCP connections |
+| CLI cannot connect | Server status, Unix socket path (`TRI_SOCKET`, `$XDG_RUNTIME_DIR/tri/server.sock`, or `/run/tri/server.sock`), and socket permissions (`TRI_SOCKET_MODE`) |
+| Authentication fails | Identical nonempty `TRI_NODE_TOKEN` (or `TRI_AUTH_TOKEN`) values on server and compute clients, or user registration via `tri_user list` |
 | No nodes are registered | Client service logs, server reachability, and authentication |
 | `tri_node --check` fails | Run `tri-client --check` on that node; inspect actual delegation and device enforcement, or use system-managed execution |
 | Task stays in `wait` | Requested node, resource capacity, prerequisites, and node availability |
