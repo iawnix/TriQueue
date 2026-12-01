@@ -12,7 +12,8 @@ See the [usage guide](usage.md) for examples and the
 | `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, or `/tmp/tri.sock` if unset | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
 | `TRI_SOCKET_MODE` | `0600` | Octal permission mode for the server Unix socket (e.g. `0666` or `0660` for multi-user) |
 | `TRI_SERVER_ADDR` | `127.0.0.1:7400` | Server TCP bind address and destination for compute clients |
-| `TRI_NODE_TOKEN` | Unset (falls back to `TRI_AUTH_TOKEN`) | Shared token for compute-node TCP authentication |
+| `TRI_NODE_TOKEN` | Unset (falls back to `TRI_AUTH_TOKEN`) | Shared token for compute-node TCP authentication (required when binding non-loopback) |
+| `TRI_ALLOW_UNAUTHENTICATED_TCP` | Unset | Set to `1` to explicitly override fail-closed non-loopback TCP check (testing only) |
 | `TRI_ADMINS` | Unset | Comma-separated usernames bootstrapped as enabled `admin` users on server startup |
 | `TRI_SMTP_HOST` | Unset | SMTP server host; unset disables email notifications |
 | `TRI_SMTP_PORT` | `587` (`465` for `smtps`, `25` for `none`) | SMTP server port |
@@ -89,16 +90,17 @@ not recorded.
 ## JSON output and workflow integration
 
 All `tri` subcommands except `tri log` and `tri top` support the global `--json`
-flag. `tri log` emits raw task output without a JSON wrapper.
+flag (`tri log` and `tri top` reject `--json` explicitly).
 
 | Command | JSON result |
 | --- | --- |
-| `tri sub --json` | Object with `task`, `created`, and `deduplicated` |
-| `tri ls --json` | Array of active tasks (`--all` includes terminal history) |
+| `tri sub --json` | Object with `task`, `created`, and `deduplicated` (suppresses stderr progress line) |
+| `tri ls --json` | Array of active tasks (`--all`, `--state`, or `--limit` queries matching history) |
 | `tri show ID --json` | One task object |
 | `tri show ID --history --json` or `--events --json` | Object with `attempts` and `events` |
 | `tri show --external-id ID --json` | One task object |
-| `tri cancel ID --json` | Updated task object |
+| `tri wait ID --json` | Terminal task object (exits 0 only on `done`) |
+| `tri cancel ID... --json` | One task object (single ID) or array of task objects (multiple IDs) |
 | `tri node --json` | Array of node objects |
 | `tri user [me\|add\|set-*\|enable\|disable] --json` | One user object |
 | `tri user ls --json` | Array of user objects |

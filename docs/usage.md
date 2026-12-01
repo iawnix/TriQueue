@@ -179,11 +179,12 @@ execution records and transitions.
 
 ```bash
 tri ls
-tri ls --all
+tri ls --all --limit 20
 tri ls --mine
 tri ls --user alice
 tri ls --state run
 tri show "$job_id"
+tri wait "$job_id"
 tri cancel "$job_id"
 tri node --check
 tri top
@@ -191,9 +192,13 @@ tri top
 
 The `TIME` column in `tri ls` shows elapsed runtime as `HH:MM:SS`, or
 `D-HH:MM:SS` for jobs lasting more than a day. Tasks that have not started show
-`--`. In `tri top`, use `j`/`k` or arrow keys to select a task, `m` to toggle
-between all users and only your own tasks, `c` to request cancellation, `r` to
-refresh, and `q` or Escape to quit.
+`--`. `tri cancel` accepts multiple task IDs (`tri cancel 10 11 12`), and
+`tri wait <ID>` blocks until the task reaches a terminal state (exiting `0`
+only on `done`). In `tri top`, use `j`/`k` or arrow keys to select a task,
+`Enter`/`d` to inspect task details, `a` to toggle active-only vs. all tasks,
+`m` to toggle between all users and only your own tasks, `c` (followed by
+`y`/`Enter` to confirm) to request cancellation, `r` to refresh, and `q` or
+Escape to quit.
 
 ## Multi-user accounts and email notifications
 

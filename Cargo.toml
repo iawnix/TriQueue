@@ -25,7 +25,6 @@ path = "src/bin/tri-client.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
-comfy-table = "7"
 crossterm = "0.28"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 owo-colors = "4"
@@ -33,7 +32,7 @@ ratatui = "0.29"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 

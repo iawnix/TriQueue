@@ -266,8 +266,24 @@ fn redirect_logs(limits: &Limits) -> Result<()> {
 
 /// Runs inside the task unit. No user code executes until all checks succeed.
 pub fn exec_guarded(limits_json: &str, command: &[String]) -> ! {
+    let limits = serde_json::from_str::<Limits>(limits_json).context("parsing task limits JSON");
+    exec_guarded_parsed(limits, command)
+}
+
+/// Read `Limits` from a private file (removing it immediately so secrets do not linger on disk)
+/// and then enforce resource limits before executing the user command.
+pub fn exec_guarded_from_file(limits_path: &Path, command: &[String]) -> ! {
+    let raw = fs::read_to_string(limits_path)
+        .with_context(|| format!("reading limits file {}", limits_path.display()));
+    let _ = fs::remove_file(limits_path);
+    let limits = raw
+        .and_then(|json| serde_json::from_str::<Limits>(&json).context("parsing task limits JSON"));
+    exec_guarded_parsed(limits, command)
+}
+
+fn exec_guarded_parsed(limits: Result<Limits>, command: &[String]) -> ! {
     let verified = (|| -> Result<Limits> {
-        let mut limits: Limits = serde_json::from_str(limits_json)?;
+        let mut limits = limits?;
         ensure!(!command.is_empty(), "empty task command");
         redirect_logs(&limits)?;
         verify_current(&limits)?;

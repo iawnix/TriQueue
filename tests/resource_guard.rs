@@ -37,6 +37,40 @@ fn unchecked_task_cannot_execute_its_command() {
 }
 
 #[test]
+fn limits_file_mode_loads_and_unlinks_secret_file() {
+    let dir = std::env::temp_dir().join(format!("tri-guard-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let limits_file = dir.join(".tri-limits-test.json");
+    let marker = dir.join("should-not-exist");
+    let limits = Limits {
+        cpus: "1048575".into(),
+        memory_bytes: 64 * 1024 * 1024,
+        gpu_devices: vec![],
+        assigned_gpus: String::new(),
+        environment: vec![("SECRET_API_KEY".into(), "super-secret-value".into())],
+        stdout_path: Some(dir.join("out").to_string_lossy().into_owned()),
+        stderr_path: Some(dir.join("err").to_string_lossy().into_owned()),
+    };
+    std::fs::write(&limits_file, serde_json::to_vec(&limits).unwrap()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tri-client"))
+        .args(["__run-task", "--limits-file"])
+        .arg(&limits_file)
+        .args(["--", "touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert!(!marker.exists(), "user command ran without verified limits");
+    assert!(
+        !limits_file.exists(),
+        "limits file containing secrets must be removed immediately after reading"
+    );
+    let error = std::fs::read_to_string(dir.join("err")).unwrap();
+    assert!(error.contains("TRI resource enforcement failed"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn unallocated_device_access_cannot_be_claimed_as_isolated() {
     let limits = Limits {
         cpus: "0".into(),

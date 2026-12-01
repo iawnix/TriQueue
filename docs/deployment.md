@@ -14,14 +14,15 @@ different servers. Task-unit names contain task IDs and attempt numbers, not a
 queue identifier; clients under the same account can otherwise interfere with
 each other's units during reconciliation.
 
-CLI tools normally run on the server host and connect through a Unix socket.
-They can also connect through TCP when their configured socket does not exist.
-Compute clients always use TCP.
+CLI tools run on the server host and always connect through the server Unix
+socket, authenticating via Linux kernel peer credentials (`SO_PEERCRED`).
+Compute clients connect over TCP and are restricted to node RPCs.
 
-TriQueue runs tasks as the compute client's account. Use it for trusted jobs
-and trusted callers. The shared authentication token is not a per-user
-permission system. The server is a single point of availability; this project
-does not provide replicated control servers or database failover.
+Use TriQueue for trusted small clusters. In multi-user system mode, `tri-server`
+runs under a dedicated low-privilege `tri` account while root-owned `tri-client`
+services execute each user's jobs under their non-root Linux account via systemd.
+The server is a single point of availability; this project does not provide
+replicated control servers or database failover.
 
 ## Prepare storage and software
 
@@ -52,16 +53,27 @@ environment files described below. Protect those files with mode `600`.
 
 Set the server's `TRI_SERVER_ADDR` to its private interface and port, such as
 `192.0.2.10:7400` (replace this documentation address). Compute clients use that
-same server address. Permit the port only from intended compute nodes. TCP
-accepts compute-node RPCs only and rejects CLI requests. The protocol uses plain
-TCP; use a trusted private network or a protected tunnel when traffic crosses an
-untrusted network.
+same server address. Permit the port only from intended compute nodes. When
+binding any non-loopback address, `tri-server` refuses to start without
+`TRI_NODE_TOKEN` (fail-closed; override only for testing with
+`TRI_ALLOW_UNAUTHENTICATED_TCP=1`). TCP accepts compute-node RPCs only and
+rejects CLI requests. The protocol uses plain TCP; use a trusted private network
+or a protected tunnel when traffic crosses an untrusted network.
 
 CLI tools always connect over the local server Unix socket and authenticate
 automatically via Linux kernel peer credentials (`SO_PEERCRED`). For multi-user
-hosts, deploy `deploy/system/tri-server.service` with `/run/tri/server.sock`,
-`TRI_SOCKET_MODE=0666` (or `0660` with a shared group), and `TRI_ADMINS`, then
-manage accounts with `tri user`. When `TRI_SOCKET` is unset, CLI tools check
+hosts, install [`deploy/system/tri-server.service`](../deploy/system/tri-server.service)
+with [`deploy/install-system-server.sh`](../deploy/install-system-server.sh):
+
+```bash
+sudo bash deploy/install-system-server.sh /path/to/server.env
+sudo usermod -aG tri alice
+sudo tri user add alice --email alice@example.com --mail-type end,fail
+```
+
+This creates a dedicated low-privilege `tri` service user/group, binds
+`/run/tri/server.sock` with mode `0660`, and stores `/etc/tri/server.env` with
+mode `640` (`root:tri`). When `TRI_SOCKET` is unset, CLI tools check
 `$XDG_RUNTIME_DIR/tri/server.sock` and fall back to `/run/tri/server.sock`.
 
 ## System-managed compute client (recommended)
@@ -82,12 +94,15 @@ user-service section below:
 cargo build --release --locked --bins
 ```
 
-After draining active tasks, install the system client using the task account
-and the existing client environment file. For example, replace `worker` and
-the file path with your own:
+After draining active tasks, install the system client using either single-user
+mode or multi-user mode:
 
 ```bash
+# Single-user mode (all jobs run as `worker`):
 sudo bash deploy/install-system-client.sh worker /home/worker/.config/tri/client.env
+
+# Multi-user mode (client.env sets TRI_ALLOW_USERS and/or TRI_ALLOW_GROUP + TRI_CHECK_USER):
+sudo bash deploy/install-system-client.sh --multi-user /path/to/client.env
 ```
 
 The installer checks actual resource enforcement from a temporary system

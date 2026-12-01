@@ -5,12 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=tri
+Group=tri
 RuntimeDirectory=tri
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
 StateDirectory=tri
 StateDirectoryMode=0700
 Environment=TRI_SOCKET=/run/tri/server.sock
-Environment=TRI_SOCKET_MODE=0666
+Environment=TRI_SOCKET_MODE=0660
 Environment=TRI_DATA_DIR=/var/lib/tri/data
 Environment=TRI_DB=/var/lib/tri/tri.db
 # Configure TRI_SERVER_ADDR, TRI_NODE_TOKEN, TRI_ADMINS, and optional TRI_SMTP_* in /etc/tri/server.env
@@ -19,6 +21,10 @@ ExecStart=/usr/local/bin/tri-server
 Restart=on-failure
 RestartSec=2
 UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
 
 [Install]
 WantedBy=multi-user.target

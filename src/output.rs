@@ -1,28 +1,41 @@
 use crate::model::{NodeInfo, Task, TaskState, UserInfo, UserRole, format_mail_events};
 use owo_colors::OwoColorize;
 
+fn truncate_cell(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        value.to_owned()
+    } else if max_chars <= 1 {
+        value.chars().take(max_chars).collect()
+    } else {
+        let mut s: String = value.chars().take(max_chars - 1).collect();
+        s.push('…');
+        s
+    }
+}
+
 pub fn tasks(tasks: &[Task]) {
     if tasks.is_empty() {
         println!("No tasks.");
         return;
     }
     println!(
-        "{:<5} {:<10} {:<9} {:<7} {:>4}  {:>4}  {:>8}  {:>11}  NAME",
+        "{:<5} {:<10} {:<9} {:<8} {:>4}  {:>4}  {:>8}  {:>11}  NAME",
         "ID", "USER", "STATE", "NODE", "CPU", "GPU", "MEM", "TIME"
     );
     println!(
-        "───── ────────── ───────── ─────── ────  ────  ────────  ───────────  ──────────────────────────────"
+        "───── ────────── ───────── ──────── ────  ────  ────────  ───────────  ──────────────────────────────"
     );
     for task in tasks {
         let state = colored_state(&task.state);
         let state_pad = " ".repeat(9usize.saturating_sub(task.state.as_str().len()));
         println!(
-            "{:<5} {:<10} {}{} {:<7} {:>4}  {:>4}  {:>8}  {:>11}  {}",
+            "{:<5} {:<10} {}{} {:<8} {:>4}  {:>4}  {:>8}  {:>11}  {}",
             task.id,
-            task.owner.as_deref().unwrap_or("--"),
+            truncate_cell(task.owner.as_deref().unwrap_or("--"), 10),
             state,
             state_pad,
-            task.node.as_deref().unwrap_or("--"),
+            truncate_cell(task.node.as_deref().unwrap_or("--"), 8),
             task.spec.requested_cpu,
             task.spec.requested_gpus,
             format_bytes(task.spec.requested_mem_bytes),
@@ -110,7 +123,7 @@ pub fn nodes(nodes: &[NodeInfo]) {
         let state_pad = " ".repeat(7usize.saturating_sub(label.len()));
         println!(
             "{:<8} {}{} {:>3}/{:<5}  {:>2}/{:<5}  {:>7}/{:<7}  {:>5}  {}",
-            node.name,
+            truncate_cell(&node.name, 8),
             state,
             state_pad,
             node.cpu_used,
@@ -266,11 +279,11 @@ pub fn users(users: &[UserInfo]) {
         let pad = " ".repeat(9usize.saturating_sub(status.len()));
         println!(
             "{:<14} {:<7} {}{} {:<28} {}",
-            user.username,
+            truncate_cell(&user.username, 14),
             user.role,
             colored_status,
             pad,
-            user.email.as_deref().unwrap_or("--"),
+            truncate_cell(user.email.as_deref().unwrap_or("--"), 28),
             format_mail_events(&user.default_mail_events)
         );
     }
@@ -287,37 +300,20 @@ pub fn users_json(users: &[UserInfo]) -> anyhow::Result<()> {
 }
 
 pub fn json_error(error: &anyhow::Error) -> ! {
-    let message = error.to_string();
-    let (code, retryable) = if message.starts_with("request_id_reused:") {
-        ("request_id_reused", false)
-    } else if message.starts_with("external_id_conflict:") {
-        ("external_id_conflict", false)
-    } else if message.starts_with("permission denied:")
-        || message.contains("is not registered")
-        || message.contains("is disabled")
-        || message.contains("root cannot submit")
-        || message.contains("root does not have")
-        || message.contains("authentication failed")
-    {
-        ("permission_denied", false)
-    } else if message.contains("must be greater than zero")
-        || message.contains("must not be empty")
-        || message.contains("must be an absolute path")
-        || message.contains("cannot specify both")
-        || message.contains("cannot demote")
-        || message.contains("cannot disable")
-        || message.contains("already exists")
-        || message.contains("SMTP is not configured")
-        || message.contains("no email configured")
-        || message.contains("invalid email")
-        || message.contains("invalid mail event")
-        || message.contains("invalid role")
-        || message.contains("username")
-    {
-        ("invalid_request", false)
-    } else {
-        ("request_failed", true)
-    };
+    let (code, message, retryable) =
+        if let Some(api) = error.downcast_ref::<crate::protocol::ApiError>() {
+            (api.code.as_str(), api.message.clone(), api.retryable)
+        } else {
+            let message = error.to_string();
+            let is_transport = message.contains("connecting to ")
+                || message.contains("timed out")
+                || message.contains("closed the connection");
+            if is_transport {
+                ("unavailable", message, true)
+            } else {
+                ("invalid_request", message, false)
+            }
+        };
     println!(
         "{}",
         serde_json::json!({

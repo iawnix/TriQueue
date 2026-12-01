@@ -86,7 +86,7 @@ impl SmtpConfig {
             for part in raw.split(',') {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
-                    admin_emails.push(validate_email(trimmed, &[])?);
+                    admin_emails.push(validate_email(trimmed, &allowed_domains)?);
                 }
             }
         }

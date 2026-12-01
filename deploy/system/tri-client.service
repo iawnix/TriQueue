@@ -8,6 +8,9 @@ Type=simple
 # The client manages system units.
 # Set TRI_TASK_USER for single-user mode, or TRI_ALLOW_USERS / TRI_ALLOW_GROUP for multi-user mode.
 # Set TRI_NODE_TOKEN to authenticate compute-node TCP connections.
+CacheDirectory=tri-scratch
+CacheDirectoryMode=0755
+Environment=TRI_NODE_SCRATCH=/var/cache/tri-scratch
 EnvironmentFile=/etc/tri/client.env
 ExecStart=/usr/local/bin/tri-client
 Restart=on-failure

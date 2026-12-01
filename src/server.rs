@@ -5,7 +5,7 @@ use crate::mailer::{
 use crate::model::{
     NodeHeartbeat, NodeInfo, NodeRegistration, Task, TaskId, TaskState, UserInfo, UserRole,
 };
-use crate::protocol::{PROTOCOL_VERSION, Request, Response, capabilities};
+use crate::protocol::{ApiError, ErrorCode, PROTOCOL_VERSION, Request, Response, capabilities};
 use crate::store::{DependencyStatus, LEASE_SECONDS, Store};
 use crate::{socket_path, tcp_addr};
 use anyhow::{Context, Result};
@@ -103,12 +103,19 @@ impl Server {
             tracing::info!(host = %mailer.config().host, port = mailer.config().port, "SMTP notifications enabled");
             self = self.with_mailer(mailer);
         }
-        if let Some(mailer) = self.mailer.clone() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let outbox_handle = if let Some(mailer) = self.mailer.clone() {
             let store = self.store.clone();
-            tokio::spawn(async move {
-                crate::mailer::run_outbox_worker(store, mailer).await;
-            });
-        }
+            let mut rx = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                tokio::select! {
+                    _ = crate::mailer::run_outbox_worker(store, mailer) => {}
+                    _ = rx.changed() => {}
+                }
+            }))
+        } else {
+            None
+        };
 
         let socket = socket_path();
         if let Some(parent) = socket.parent() {
@@ -126,7 +133,6 @@ impl Server {
             )?;
         }
         let tcp = TcpListener::bind(tcp_addr()).await?;
-        tracing::info!(socket = %socket.display(), "tri-server ready");
         let node_token = std::env::var("TRI_NODE_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty())
@@ -135,72 +141,128 @@ impl Server {
                     .ok()
                     .filter(|token| !token.trim().is_empty())
             });
+        let allow_unauth_tcp = std::env::var("TRI_ALLOW_UNAUTHENTICATED_TCP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        validate_tcp_bind_security(tcp.local_addr()?, node_token.is_some(), allow_unauth_tcp)?;
         if node_token.is_none() {
             tracing::warn!(
-                "TCP node authentication is disabled; set TRI_NODE_TOKEN for compute-client authentication"
+                addr = %tcp.local_addr()?,
+                "TCP node authentication is disabled on loopback; set TRI_NODE_TOKEN for compute-client authentication"
             );
         }
+        tracing::info!(socket = %socket.display(), tcp = %tcp.local_addr()?, "tri-server ready");
 
         let reaper = self.clone();
-        tokio::spawn(async move {
+        let mut reaper_shutdown = shutdown_rx.clone();
+        let reaper_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
-                interval.tick().await;
-                if let Err(error) = reaper.reap_expired() {
-                    tracing::warn!(%error, "failed to reap expired task leases");
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if let Err(error) = reaper.reap_expired() {
+                            tracing::warn!(%error, "failed to reap expired task leases");
+                        }
+                    }
+                    _ = reaper_shutdown.changed() => break,
                 }
             }
         });
 
+        let unix_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_UNIX_CONNECTIONS));
+        let tcp_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TCP_CONNECTIONS));
+
         let unix_server = self.clone();
-        tokio::spawn(async move {
+        let mut unix_shutdown = shutdown_rx.clone();
+        let unix_handle = tokio::spawn(async move {
             loop {
-                match unix.accept().await {
-                    Ok((stream, _)) => {
-                        let server = unix_server.clone();
-                        let peer_uid = match stream.peer_cred() {
-                            Ok(cred) => cred.uid(),
-                            Err(error) => {
-                                tracing::warn!(%error, "failed to read Unix peer credentials");
+                tokio::select! {
+                    _ = unix_shutdown.changed() => break,
+                    accepted = unix.accept() => match accepted {
+                        Ok((stream, _)) => {
+                            let permit = match unix_limit.clone().try_acquire_owned() {
+                                Ok(permit) => permit,
+                                Err(_) => {
+                                    tracing::warn!("Unix connection limit reached; dropping connection");
+                                    continue;
+                                }
+                            };
+                            let server = unix_server.clone();
+                            let peer_uid = match stream.peer_cred() {
+                                Ok(cred) => cred.uid(),
+                                Err(error) => {
+                                    tracing::warn!(%error, "failed to read Unix peer credentials");
+                                    continue;
+                                }
+                            };
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if let Err(error) =
+                                    handle_stream(server, stream, PeerKind::Unix(peer_uid), None).await
+                                {
+                                    tracing::warn!(uid = peer_uid, %error, "Unix request failed");
+                                }
+                            });
+                        }
+                        Err(error) => tracing::error!(%error, "Unix accept failed"),
+                    }
+                }
+            }
+        });
+
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("received SIGINT; shutting down tri-server");
+                    break;
+                }
+                _ = sigterm.recv() => {
+                    tracing::info!("received SIGTERM; shutting down tri-server");
+                    break;
+                }
+                accepted = tcp.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        let permit = match tcp_limit.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                tracing::warn!(%peer, "TCP connection limit reached; dropping connection");
                                 continue;
                             }
                         };
+                        let server = self.clone();
+                        let node_token = node_token.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(error) =
-                                handle_stream(server, stream, PeerKind::Unix(peer_uid), None).await
+                                handle_stream(server, stream, PeerKind::Tcp, node_token).await
                             {
-                                tracing::warn!(uid = peer_uid, %error, "Unix request failed");
+                                tracing::warn!(%peer, %error, "TCP request failed");
                             }
                         });
                     }
-                    Err(error) => tracing::error!(%error, "Unix accept failed"),
-                }
-            }
-        });
-
-        loop {
-            match tcp.accept().await {
-                Ok((stream, peer)) => {
-                    let server = self.clone();
-                    let node_token = node_token.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) =
-                            handle_stream(server, stream, PeerKind::Tcp, node_token).await
-                        {
-                            tracing::warn!(%peer, %error, "TCP request failed");
-                        }
-                    });
-                }
-                Err(error) => {
-                    tracing::error!(%error, "TCP accept failed");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    Err(error) => {
+                        tracing::error!(%error, "TCP accept failed");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                 }
             }
         }
+
+        let _ = shutdown_tx.send(true);
+        let _ = unix_handle.await;
+        let _ = reaper_handle.await;
+        if let Some(handle) = outbox_handle {
+            let _ = handle.await;
+        }
+        let _ = tokio::fs::remove_file(&socket).await;
+        tracing::info!("tri-server stopped cleanly");
+        Ok(())
     }
 
     pub fn authenticate_unix_uid(&self, uid: u32) -> Result<Caller> {
-        let username = resolve_uid_username(uid)?;
+        let username = crate::resolve_uid_username(uid)?;
         if uid == 0 {
             return Ok(Caller::User {
                 username,
@@ -325,7 +387,13 @@ impl Server {
                         .submit_with_receipt_for_owner(owner, request_id.as_deref(), spec)?;
                 Ok(Response::Submitted { task, created })
             }
-            Request::List { state, owner, mine } => {
+            Request::List {
+                state,
+                owner,
+                mine,
+                active_only,
+                limit,
+            } => {
                 anyhow::ensure!(
                     !(mine && owner.is_some()),
                     "cannot specify both mine and owner filters"
@@ -340,7 +408,7 @@ impl Server {
                 };
                 let tasks = self
                     .store
-                    .list_filtered(state.as_deref(), effective_owner)?
+                    .list_filtered(state.as_deref(), effective_owner, active_only, limit)?
                     .into_iter()
                     .map(|task| task.redacted_for_viewer(caller.username(), caller.is_admin()))
                     .collect();
@@ -350,7 +418,9 @@ impl Server {
                 Some(task) => Ok(Response::Task(
                     task.redacted_for_viewer(caller.username(), caller.is_admin()),
                 )),
-                None => Ok(Response::Error(format!("task {id} does not exist"))),
+                None => Ok(Response::Error(ApiError::not_found(format!(
+                    "task {id} does not exist"
+                )))),
             },
             Request::History { id } => {
                 let mut history = self.store.history(id)?;
@@ -388,13 +458,15 @@ impl Server {
                 Some(task) => Ok(Response::Task(
                     task.redacted_for_viewer(caller.username(), caller.is_admin()),
                 )),
-                None => Ok(Response::Error(format!(
+                None => Ok(Response::Error(ApiError::not_found(format!(
                     "external_id {external_id:?} does not exist"
-                ))),
+                )))),
             },
             Request::Cancel { id } => {
                 let Some(existing) = self.store.get(id)? else {
-                    return Ok(Response::Error(format!("task {id} does not exist")));
+                    return Ok(Response::Error(ApiError::not_found(format!(
+                        "task {id} does not exist"
+                    ))));
                 };
                 if !caller.is_admin() {
                     anyhow::ensure!(
@@ -416,16 +488,23 @@ impl Server {
                         }
                         Ok(Response::Task(task))
                     }
-                    None => Ok(Response::Error(format!("task {id} does not exist"))),
+                    None => Ok(Response::Error(ApiError::not_found(format!(
+                        "task {id} does not exist"
+                    )))),
                 }
             }
             Request::Nodes => {
-                let nodes = self.nodes.lock().expect("nodes mutex poisoned");
-                let tasks = self.store.list(None)?;
+                let nodes: Vec<NodeInfo> = self
+                    .nodes
+                    .lock()
+                    .expect("nodes mutex poisoned")
+                    .values()
+                    .cloned()
+                    .collect();
+                let tasks = self.store.list_active()?;
                 Ok(Response::Nodes(
                     nodes
-                        .values()
-                        .cloned()
+                        .into_iter()
                         .map(|mut node| {
                             let allocation = NodeAllocation::from_tasks(&tasks, &node.name);
                             node.quarantined = tasks.iter().any(|task| {
@@ -565,6 +644,19 @@ impl Server {
                         .set_user_email(&username, validated_email.as_deref())?,
                 ))
             }
+            Request::UserSetMailEvents {
+                username,
+                default_mail_events,
+            } => {
+                anyhow::ensure!(
+                    caller.is_admin(),
+                    "permission denied: administrator role required"
+                );
+                Ok(Response::User(
+                    self.store
+                        .set_user_mail_events(&username, &default_mail_events)?,
+                ))
+            }
             Request::UserSetEnabled { username, enabled } => {
                 anyhow::ensure!(
                     caller.is_admin(),
@@ -597,6 +689,15 @@ impl Server {
             }
             Request::Poll { node } => Ok(Response::Assignment(self.poll(&node)?)),
             Request::Complete { result } => {
+                if matches!(caller, Caller::Node) {
+                    anyhow::ensure!(
+                        result
+                            .node
+                            .as_deref()
+                            .is_some_and(|node| !node.trim().is_empty()),
+                        "completion report must include node name"
+                    );
+                }
                 self.complete(&result)?;
                 Ok(Response::Ok)
             }
@@ -752,26 +853,26 @@ impl Server {
     }
 
     fn heartbeat(&self, heartbeat: NodeHeartbeat) -> Result<Vec<TaskId>> {
-        let mut nodes = self.nodes.lock().expect("nodes mutex poisoned");
-        if let Some(node) = nodes.get_mut(&heartbeat.name) {
-            node.online = true;
-            node.last_seen = crate::now_string();
-        }
-        let mut cancelled = Vec::new();
-        for running in &heartbeat.running_tasks {
-            if let Some(task) = self.store.get(running.id)?
-                && task.node.as_deref() == Some(&heartbeat.name)
-                && task.lease_id == running.lease_id
-                && let Some(lease_id) = &running.lease_id
-            {
-                let (_, expired) = self.store.renew_lease_with_expired(running.id, lease_id)?;
-                if let Err(error) = self.notify_quarantine(&expired) {
-                    tracing::warn!(%error, "failed to enqueue quarantine notifications");
-                }
-                if task.state == TaskState::Cancel {
-                    cancelled.push(task.id);
-                }
+        {
+            let mut nodes = self.nodes.lock().expect("nodes mutex poisoned");
+            if let Some(node) = nodes.get_mut(&heartbeat.name) {
+                node.online = true;
+                node.last_seen = crate::now_string();
             }
+        }
+        let leases: Vec<(TaskId, &str)> = heartbeat
+            .running_tasks
+            .iter()
+            .filter_map(|running| {
+                running
+                    .lease_id
+                    .as_deref()
+                    .map(|lease_id| (running.id, lease_id))
+            })
+            .collect();
+        let (cancelled, expired) = self.store.renew_leases_batch(&heartbeat.name, &leases)?;
+        if let Err(error) = self.notify_quarantine(&expired) {
+            tracing::warn!(%error, "failed to enqueue quarantine notifications");
         }
         Ok(cancelled)
     }
@@ -824,17 +925,17 @@ impl Server {
         if let Err(error) = self.notify_quarantine(&expired) {
             tracing::warn!(%error, "failed to enqueue quarantine notifications");
         }
-        let all_tasks = self.store.list(None)?;
-        if all_tasks
+        let active_tasks = self.store.list_active()?;
+        if active_tasks
             .iter()
             .any(|task| task.node.as_deref() == Some(node_name) && task.recovery_pending)
         {
             return Ok(None);
         }
-        let tasks = all_tasks
+        let tasks = active_tasks
             .iter()
             .filter(|task| task.state == TaskState::Wait);
-        let allocation = NodeAllocation::from_tasks(&all_tasks, node_name);
+        let allocation = NodeAllocation::from_tasks(&active_tasks, node_name);
         let occupied_cpus = &allocation.cpus;
         let occupied_gpus = &allocation.gpus;
         let occupied_memory = allocation.memory;
@@ -934,22 +1035,32 @@ fn node_supports_owner(node: &NodeInfo, owner: Option<&str>) -> bool {
         cap.starts_with("task_user:")
             || cap.starts_with("allow_user:")
             || cap.starts_with("allow_group:")
+            || cap.starts_with("allow_group_resolved:")
     });
     if !has_user_policy {
         return true;
     }
+    let task_user_cap = format!("task_user:{owner}");
+    let allow_user_cap = format!("allow_user:{owner}");
     if node
         .capabilities
         .iter()
-        .any(|cap| cap.starts_with("allow_group:"))
+        .any(|cap| cap == &task_user_cap || cap == &allow_user_cap)
     {
         return true;
     }
-    let task_user_cap = format!("task_user:{owner}");
-    let allow_user_cap = format!("allow_user:{owner}");
-    node.capabilities
-        .iter()
-        .any(|cap| cap == &task_user_cap || cap == &allow_user_cap)
+    // If the node advertised `allow_group:<name>` without `allow_group_resolved:<name>`,
+    // group membership could not be pre-resolved (e.g. external LDAP/NSS), so fall back
+    // to node-side verification. When `allow_group_resolved:<name>` is present, the
+    // expanded `allow_user:*` list is authoritative.
+    node.capabilities.iter().any(|cap| {
+        if let Some(group) = cap.strip_prefix("allow_group:") {
+            let resolved_marker = format!("allow_group_resolved:{group}");
+            !node.capabilities.iter().any(|c| c == &resolved_marker)
+        } else {
+            false
+        }
+    })
 }
 
 /// One reservation snapshot powers both admission and node display.
@@ -968,35 +1079,21 @@ impl NodeAllocation {
             .iter()
             .filter(|task| task.node.as_deref() == Some(node_name) && task.reserves_resources())
         {
-            result
-                .cpus
-                .extend(parse_resource_set(task.assigned_cpus.as_deref()));
-            result
-                .gpus
-                .extend(parse_resource_set(task.assigned_gpus.as_deref()));
+            if let Some(cpus) = task.assigned_cpus.as_deref()
+                && let Ok(parsed) = crate::resources::parse_set(cpus)
+            {
+                result.cpus.extend(parsed);
+            }
+            if let Some(gpus) = task.assigned_gpus.as_deref()
+                && let Ok(parsed) = crate::resources::parse_set(gpus)
+            {
+                result.gpus.extend(parsed);
+            }
             result.memory = result.memory.saturating_add(task.spec.requested_mem_bytes);
             result.tasks.push(task.id);
         }
         result
     }
-}
-
-fn parse_resource_set(value: Option<&str>) -> std::collections::BTreeSet<u32> {
-    let mut result = std::collections::BTreeSet::new();
-    let Some(value) = value else { return result };
-    for part in value.split(',') {
-        let Some((start, end)) = part.split_once('-') else {
-            if let Ok(index) = part.parse::<u32>() {
-                result.insert(index);
-            }
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) else {
-            continue;
-        };
-        result.extend(start..=end);
-    }
-    result
 }
 
 fn first_free_range(
@@ -1110,6 +1207,7 @@ mod tests {
             .handle(Request::Complete {
                 result: TaskResult {
                     id: ids[0],
+                    node: Some("fed1".into()),
                     state: TaskState::Done,
                     exit_code: Some(0),
                     error: None,
@@ -1224,14 +1322,8 @@ mod tests {
     fn heartbeat_for(task: &Task, node: &str) -> NodeHeartbeat {
         NodeHeartbeat {
             name: node.into(),
-            cpu_used: 0,
-            memory_used: 0,
-            gpu_used: 0,
             running_tasks: vec![crate::model::RunningTask {
                 id: task.id,
-                cpu_count: task.spec.requested_cpu,
-                memory_bytes: task.spec.requested_mem_bytes,
-                gpu_count: task.spec.requested_gpus,
                 lease_id: task.lease_id.clone(),
             }],
         }
@@ -1439,9 +1531,6 @@ mod tests {
             .handle(Request::Heartbeat {
                 heartbeat: NodeHeartbeat {
                     name: "fed1".into(),
-                    cpu_used: 0,
-                    memory_used: 0,
-                    gpu_used: 0,
                     running_tasks: vec![],
                 },
             })
@@ -1459,6 +1548,7 @@ mod tests {
         assert!(poll_assignment(&server).is_none());
         let mut result = TaskResult {
             id: first.id,
+            node: Some("fed1".into()),
             state: TaskState::Cancel,
             exit_code: None,
             error: Some("cancel confirmed by node".into()),
@@ -1492,9 +1582,6 @@ mod tests {
             .handle(Request::Heartbeat {
                 heartbeat: NodeHeartbeat {
                     name: "fed1".into(),
-                    cpu_used: 0,
-                    memory_used: 0,
-                    gpu_used: 0,
                     running_tasks: vec![],
                 },
             })
@@ -1532,6 +1619,7 @@ mod tests {
                 .handle(Request::Complete {
                     result: TaskResult {
                         id: first.id,
+                        node: Some("fed1".into()),
                         state: TaskState::Cancel,
                         exit_code: None,
                         error: None,
@@ -1565,6 +1653,7 @@ mod tests {
             assert_eq!(node_view(&server).cpu_used, 24);
             let mut result = TaskResult {
                 id: claimed.task.id,
+                node: Some("fed1".into()),
                 state: TaskState::Run,
                 exit_code: None,
                 error: None,
@@ -1698,7 +1787,7 @@ mod tests {
         buf_reader.read_line(&mut line).await.unwrap();
         assert!(matches!(
             serde_json::from_str::<Response>(line.trim()).unwrap(),
-            Response::Error(msg) if msg.contains("Unix socket")
+            Response::Error(err) if err.code == ErrorCode::PermissionDenied && err.message.contains("Unix socket")
         ));
         drop(buf_reader);
         drop(reader);
@@ -1899,6 +1988,8 @@ mod tests {
                     state: None,
                     owner: None,
                     mine: false,
+                    active_only: false,
+                    limit: None,
                 },
             )
             .unwrap()
@@ -1917,6 +2008,8 @@ mod tests {
                     state: None,
                     owner: None,
                     mine: true,
+                    active_only: false,
+                    limit: None,
                 },
             )
             .unwrap()
@@ -1933,6 +2026,8 @@ mod tests {
                         state: None,
                         owner: Some("alice".into()),
                         mine: true,
+                        active_only: false,
+                        limit: None,
                     },
                 )
                 .is_err()
@@ -2124,6 +2219,7 @@ mod tests {
         // Complete task -> enqueues 'end' notification; duplicate complete does not re-enqueue.
         let result = TaskResult {
             id: task.id,
+            node: Some("fed1".into()),
             state: TaskState::Done,
             exit_code: Some(0),
             error: None,
@@ -2202,12 +2298,201 @@ mod tests {
         assert_eq!(alice.role, UserRole::User);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn lease_id_is_random_and_completion_verifies_node_ownership() {
+        let (server, root) = test_server("lease-node-auth");
+        let t1 = submit_resources(&server, "job1", 1, 1024, 0);
+        let t2 = submit_resources(&server, "job2", 1, 1024, 0);
+        let a1 = poll_assignment(&server).unwrap();
+        let a2 = poll_assignment(&server).unwrap();
+        let l1 = a1.task.lease_id.clone().unwrap();
+        let l2 = a2.task.lease_id.clone().unwrap();
+        assert_ne!(l1, format!("tri-{}-attempt-1", t1.id));
+        assert!(l1.len() >= 36);
+        assert_ne!(
+            l1.rsplit('-').next(),
+            l2.rsplit('-').next(),
+            "lease tokens must be randomly generated"
+        );
+
+        // Missing node field is rejected for Caller::Node.
+        let err = server
+            .handle_as(
+                &Caller::Node,
+                Request::Complete {
+                    result: TaskResult {
+                        id: t1.id,
+                        node: None,
+                        state: TaskState::Done,
+                        exit_code: Some(0),
+                        error: None,
+                        attempt: 1,
+                        lease_id: Some(l1.clone()),
+                    },
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("node name"));
+
+        // Spoofed node cannot complete another node's task even with the right lease_id.
+        server
+            .handle_as(
+                &Caller::Node,
+                Request::Complete {
+                    result: TaskResult {
+                        id: t1.id,
+                        node: Some("evil-node".into()),
+                        state: TaskState::Done,
+                        exit_code: Some(0),
+                        error: None,
+                        attempt: 1,
+                        lease_id: Some(l1.clone()),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            server.store.get(t1.id).unwrap().unwrap().state,
+            TaskState::Run
+        );
+
+        // Matching node succeeds.
+        server
+            .handle_as(
+                &Caller::Node,
+                Request::Complete {
+                    result: TaskResult {
+                        id: t1.id,
+                        node: Some("fed1".into()),
+                        state: TaskState::Done,
+                        exit_code: Some(0),
+                        error: None,
+                        attempt: 1,
+                        lease_id: Some(l1),
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            server.store.get(t1.id).unwrap().unwrap().state,
+            TaskState::Done
+        );
+        assert_eq!(
+            server.store.get(t2.id).unwrap().unwrap().state,
+            TaskState::Run
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_loopback_tcp_bind_requires_node_token_by_default() {
+        let loopback: std::net::SocketAddr = "127.0.0.1:7400".parse().unwrap();
+        let wildcard: std::net::SocketAddr = "0.0.0.0:7400".parse().unwrap();
+        assert!(validate_tcp_bind_security(loopback, false, false).is_ok());
+        assert!(validate_tcp_bind_security(wildcard, false, false).is_err());
+        assert!(validate_tcp_bind_security(wildcard, true, false).is_ok());
+        assert!(validate_tcp_bind_security(wildcard, false, true).is_ok());
+    }
+
+    #[test]
+    fn structured_errors_active_filter_and_resolved_group_scheduling() {
+        let (server, root) = test_server("p1-protocol-and-filter");
+        // Missing task returns structured NotFound (retryable = false).
+        let Response::Error(err) = server.handle(Request::Get { id: 999 }).unwrap() else {
+            panic!("expected structured error");
+        };
+        assert_eq!(err.code, ErrorCode::NotFound);
+        assert!(!err.retryable);
+
+        // Active-only filter and limit push down cleanly.
+        let t1 = submit_resources(&server, "t1", 1, 1024, 0);
+        let t2 = submit_resources(&server, "t2", 1, 1024, 0);
+        let t3 = submit_resources(&server, "t3", 1, 1024, 0);
+        let a1 = poll_assignment(&server).unwrap();
+        server
+            .handle(Request::Complete {
+                result: TaskResult {
+                    id: t1.id,
+                    node: Some("fed1".into()),
+                    state: TaskState::Done,
+                    exit_code: Some(0),
+                    error: None,
+                    attempt: 1,
+                    lease_id: a1.task.lease_id,
+                },
+            })
+            .unwrap();
+        let Response::Tasks(active) = server
+            .handle(Request::List {
+                state: None,
+                owner: None,
+                mine: false,
+                active_only: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            active.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t2.id, t3.id]
+        );
+        let Response::Tasks(limited) = server
+            .handle(Request::List {
+                state: None,
+                owner: None,
+                mine: false,
+                active_only: false,
+                limit: Some(2),
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            limited.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t2.id, t3.id]
+        );
+
+        // Resolved allow_group rejects non-member users at scheduling time instead of mis-assigning.
+        let mut node = node_view(&server);
+        node.capabilities = vec![
+            "multi_user".into(),
+            "allow_group:lab".into(),
+            "allow_group_resolved:lab".into(),
+            "allow_user:alice".into(),
+        ];
+        assert!(node_supports_owner(&node, Some("alice")));
+        assert!(!node_supports_owner(&node, Some("bob")));
+        // Unresolved allow_group still falls back to node-side check.
+        node.capabilities = vec!["multi_user".into(), "allow_group:ldap-lab".into()];
+        assert!(node_supports_owner(&node, Some("bob")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum PeerKind {
     Unix(u32),
     Tcp,
+}
+
+const MAX_CONCURRENT_UNIX_CONNECTIONS: usize = 128;
+const MAX_CONCURRENT_TCP_CONNECTIONS: usize = 128;
+
+fn validate_tcp_bind_security(
+    addr: std::net::SocketAddr,
+    has_token: bool,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    if !has_token && !addr.ip().is_loopback() && !allow_unauthenticated {
+        anyhow::bail!(
+            "refusing to bind unauthenticated TCP listener on non-loopback address {addr}; set TRI_NODE_TOKEN (or set TRI_ALLOW_UNAUTHENTICATED_TCP=1 to override)"
+        );
+    }
+    Ok(())
 }
 
 fn parse_socket_mode() -> Result<u32> {
@@ -2220,33 +2505,6 @@ fn parse_socket_mode() -> Result<u32> {
         .with_context(|| format!("invalid octal TRI_SOCKET_MODE {raw:?}"))?;
     anyhow::ensure!(mode <= 0o777, "TRI_SOCKET_MODE must be <= 0777");
     Ok(mode)
-}
-
-fn resolve_uid_username(uid: u32) -> Result<String> {
-    let mut buf_len = 1024usize;
-    loop {
-        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut buf = vec![0u8; buf_len];
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                pwd.as_mut_ptr(),
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE && buf_len < 65_536 {
-            buf_len *= 2;
-            continue;
-        }
-        anyhow::ensure!(rc == 0, "getpwuid_r({uid}) failed with errno {rc}");
-        anyhow::ensure!(!result.is_null(), "unknown system uid {uid}");
-        let pwd = unsafe { pwd.assume_init() };
-        let cstr = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) };
-        return Ok(cstr.to_string_lossy().into_owned());
-    }
 }
 
 async fn handle_stream<S>(
@@ -2270,7 +2528,9 @@ where
     else {
         write_response(
             &mut writer,
-            &Response::Error("protocol hello required as the first request".into()),
+            &Response::Error(ApiError::invalid_request(
+                "protocol hello required as the first request",
+            )),
         )
         .await?;
         return Ok(());
@@ -2278,9 +2538,9 @@ where
     if protocol_version != PROTOCOL_VERSION {
         write_response(
             &mut writer,
-            &Response::Error(format!(
+            &Response::Error(ApiError::invalid_request(format!(
                 "protocol version mismatch: client={protocol_version}, server={PROTOCOL_VERSION}"
-            )),
+            ))),
         )
         .await?;
         return Ok(());
@@ -2295,7 +2555,7 @@ where
             {
                 write_response(
                     &mut writer,
-                    &Response::Error("authentication failed".into()),
+                    &Response::Error(ApiError::permission_denied("authentication failed")),
                 )
                 .await?;
                 return Ok(());
@@ -2305,7 +2565,7 @@ where
         PeerKind::Unix(uid) => match server.authenticate_unix_uid(uid) {
             Ok(caller) => caller,
             Err(error) => {
-                write_response(&mut writer, &Response::Error(error.to_string())).await?;
+                write_response(&mut writer, &Response::Error(classify_error(&error))).await?;
                 return Ok(());
             }
         },
@@ -2324,17 +2584,64 @@ where
             Request::UserTestMail { recipient } => {
                 match server.handle_test_mail(&caller, recipient).await {
                     Ok(response) => response,
-                    Err(error) => Response::Error(error.to_string()),
+                    Err(error) => Response::Error(classify_error(&error)),
                 }
             }
             other => match server.handle_as(&caller, other) {
                 Ok(response) => response,
-                Err(error) => Response::Error(error.to_string()),
+                Err(error) => Response::Error(classify_error(&error)),
             },
         };
         write_response(&mut writer, &response).await?;
     }
     Ok(())
+}
+
+fn classify_error(error: &anyhow::Error) -> ApiError {
+    if let Some(api) = error.downcast_ref::<ApiError>() {
+        return api.clone();
+    }
+    let message = error.to_string();
+    if message.starts_with("request_id_reused:") {
+        ApiError::new(ErrorCode::RequestIdReused, message, false)
+    } else if message.starts_with("external_id_conflict:") {
+        ApiError::new(ErrorCode::ExternalIdConflict, message, false)
+    } else if message.starts_with("permission denied:")
+        || message.contains("is not registered")
+        || message.contains("is disabled")
+        || message.contains("root cannot submit")
+        || message.contains("root does not have")
+        || message.contains("authentication failed")
+    {
+        ApiError::permission_denied(message)
+    } else if message.contains("does not exist") {
+        ApiError::not_found(message)
+    } else if message.contains("already exists")
+        || message.contains("cannot demote")
+        || message.contains("cannot disable")
+        || message.contains("is not an unresolved execution")
+        || message.contains("retry requires")
+    {
+        ApiError::conflict(message)
+    } else if message.contains("must be greater than zero")
+        || message.contains("must not be empty")
+        || message.contains("must be an absolute path")
+        || message.contains("must include node name")
+        || message.contains("cannot specify both")
+        || message.contains("SMTP is not configured")
+        || message.contains("no email configured")
+        || message.contains("no recipient specified")
+        || message.contains("invalid email")
+        || message.contains("invalid mail event")
+        || message.contains("invalid role")
+        || message.contains("username")
+        || message.contains("not in TRI_MAIL_ALLOWED_DOMAINS")
+        || message.contains("protocol version mismatch")
+    {
+        ApiError::invalid_request(message)
+    } else {
+        ApiError::internal(message)
+    }
 }
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;

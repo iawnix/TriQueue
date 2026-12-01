@@ -36,7 +36,9 @@ enum Command {
     Show(ShowArgs),
     /// Read or follow a task's output log.
     Log(LogArgs),
-    /// Request cancellation of a task.
+    /// Wait until a task reaches a terminal state (exits non-zero unless done).
+    Wait(WaitArgs),
+    /// Request cancellation of one or more tasks.
     #[command(alias = "del")]
     Cancel(CancelArgs),
     /// Open the interactive terminal dashboard.
@@ -151,6 +153,9 @@ struct LsArgs {
     /// Show only tasks submitted by USERNAME.
     #[arg(long, value_name = "USERNAME")]
     user: Option<String>,
+    /// Show only the most recent N matching tasks.
+    #[arg(short = 'n', long, value_name = "N")]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -182,8 +187,19 @@ struct LogArgs {
 }
 
 #[derive(Debug, Args)]
-struct CancelArgs {
+struct WaitArgs {
+    /// Numeric task ID to wait for.
     id: i64,
+    /// Polling interval in milliseconds.
+    #[arg(long, default_value_t = 500, value_name = "MS")]
+    interval: u64,
+}
+
+#[derive(Debug, Args)]
+struct CancelArgs {
+    /// One or more numeric task IDs to cancel.
+    #[arg(required = true)]
+    ids: Vec<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -215,8 +231,11 @@ enum UserCommand {
         #[arg(long)]
         clear: bool,
     },
-    /// Set your default task email notification events (e.g. end,fail | all | none).
+    /// Set default task email notification events (e.g. end,fail | all | none).
     SetMailType {
+        /// Target username (administrator only; defaults to your own account).
+        #[arg(long)]
+        user: Option<String>,
         /// Comma-separated events: begin,end,fail,cancel, all, or none.
         events: String,
     },
@@ -286,9 +305,18 @@ async fn main() -> Result<()> {
         Command::Sub(args) => run_sub(*args, json).await,
         Command::Ls(args) => run_ls(args, json).await,
         Command::Show(args) => run_show(args, json).await,
-        Command::Log(args) => run_log(args).await,
+        Command::Log(args) => {
+            if json {
+                bail!("--json is not supported by 'tri log'");
+            }
+            run_log(args).await
+        }
+        Command::Wait(args) => run_wait(args, json).await,
         Command::Cancel(args) => run_cancel(args, json).await,
         Command::Top => {
+            if json {
+                bail!("--json is not supported by 'tri top'");
+            }
             init_logging();
             tri::tui::run().await
         }
@@ -394,7 +422,9 @@ async fn run_sub(args: SubArgs, json: bool) -> Result<()> {
         )
     };
 
-    eprintln!("submitting {}", command_to_string(&command));
+    if !json {
+        eprintln!("submitting {}", command_to_string(&command));
+    }
     let response = client::local(&Request::Submit {
         request_id: args.request_id,
         spec: TaskSpec {
@@ -426,27 +456,17 @@ async fn run_sub(args: SubArgs, json: bool) -> Result<()> {
 }
 
 async fn run_ls(args: LsArgs, json: bool) -> Result<()> {
-    let show_all = args.all || args.state.is_some();
+    let show_all = args.all || args.state.is_some() || args.limit.is_some();
     let response = client::local(&Request::List {
         state: args.state,
         owner: args.user,
         mine: args.mine,
+        active_only: !show_all && json,
+        limit: args.limit,
     })
     .await?;
     match response {
-        Response::Tasks(tasks) if json => {
-            if show_all {
-                output::tasks_json(&tasks)?;
-            } else {
-                let active: Vec<_> = tasks
-                    .into_iter()
-                    .filter(|task| {
-                        task.state == tri::model::TaskState::Wait || task.reserves_resources()
-                    })
-                    .collect();
-                output::tasks_json(&active)?;
-            }
-        }
+        Response::Tasks(tasks) if json => output::tasks_json(&tasks)?,
         Response::Tasks(tasks) if show_all => output::tasks(&tasks),
         Response::Tasks(tasks) => output::queue(&tasks),
         other => bail!("unexpected response: {other:?}"),
@@ -473,16 +493,18 @@ async fn run_show(args: ShowArgs, json: bool) -> Result<()> {
         Response::History(history) => {
             if args.history {
                 for attempt in &history.attempts {
+                    let exit = attempt
+                        .exit_code
+                        .map_or_else(|| "--".to_owned(), |code| code.to_string());
                     println!(
-                        "Attempt {}  {}  node={}  cpus={}  gpus={}  start={}  end={}  exit={:?}",
+                        "Attempt {}  {}  node={}  cpus={}  gpus={}  start={}  end={}  exit={exit}",
                         attempt.attempt,
                         attempt.state,
                         attempt.node.as_deref().unwrap_or("--"),
                         attempt.assigned_cpus.as_deref().unwrap_or("--"),
                         attempt.assigned_gpus.as_deref().unwrap_or("--"),
-                        attempt.started_at.as_deref().unwrap_or("--"),
-                        attempt.finished_at.as_deref().unwrap_or("--"),
-                        attempt.exit_code
+                        tri::format_timestamp(attempt.started_at.as_deref()),
+                        tri::format_timestamp(attempt.finished_at.as_deref()),
                     );
                     if let Some(reason) = &attempt.error {
                         println!("  {reason}");
@@ -496,7 +518,7 @@ async fn run_show(args: ShowArgs, json: bool) -> Result<()> {
                 for event in &history.events {
                     println!(
                         "{}  attempt={}  {}  {} -> {}  {}",
-                        event.at,
+                        tri::format_timestamp(Some(&event.at)),
                         event.attempt,
                         event.kind,
                         event.from_state.as_deref().unwrap_or("--"),
@@ -542,9 +564,15 @@ async fn run_log(args: LogArgs) -> Result<()> {
     } else {
         initial.stdout_path
     };
+    let node_hint = initial.node.as_deref().unwrap_or("unassigned");
     let mut offset = 0u64;
     loop {
-        drain_log(&path, &mut offset, args.follow)?;
+        drain_log(&path, &mut offset, args.follow).with_context(|| {
+            format!(
+                "opening log file {path} (task {} on node {node_hint}; 'tri log' reads local/shared paths directly)",
+                args.id
+            )
+        })?;
         if !args.follow {
             break;
         }
@@ -571,11 +599,59 @@ async fn run_log(args: LogArgs) -> Result<()> {
     Ok(())
 }
 
+async fn run_wait(args: WaitArgs, json: bool) -> Result<()> {
+    let poll_ms = args.interval.max(100);
+    loop {
+        let task = match client::local(&Request::Get { id: args.id }).await? {
+            Response::Task(task) => task,
+            other => bail!("unexpected response: {other:?}"),
+        };
+        let is_terminal = task.finished_at.is_some()
+            && matches!(
+                task.state,
+                tri::model::TaskState::Done
+                    | tri::model::TaskState::Fail
+                    | tri::model::TaskState::Cancel
+                    | tri::model::TaskState::Lost
+                    | tri::model::TaskState::Blocked
+                    | tri::model::TaskState::TimedOut
+            );
+        if is_terminal {
+            if json {
+                output::task_json(&task)?;
+            } else {
+                output::task(&task);
+            }
+            if task.state != tri::model::TaskState::Done {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        sleep(Duration::from_millis(poll_ms)).await;
+    }
+}
+
 async fn run_cancel(args: CancelArgs, json: bool) -> Result<()> {
-    match client::local(&Request::Cancel { id: args.id }).await? {
-        Response::Task(task) if json => output::task_json(&task)?,
-        Response::Task(task) => output::task(&task),
-        other => bail!("unexpected response: {other:?}"),
+    if args.ids.len() == 1 {
+        let id = args.ids[0];
+        match client::local(&Request::Cancel { id }).await? {
+            Response::Task(task) if json => output::task_json(&task)?,
+            Response::Task(task) => output::task(&task),
+            other => bail!("unexpected response: {other:?}"),
+        }
+        return Ok(());
+    }
+    let mut cancelled = Vec::with_capacity(args.ids.len());
+    for id in args.ids {
+        match client::local(&Request::Cancel { id }).await? {
+            Response::Task(task) => cancelled.push(task),
+            other => bail!("unexpected response: {other:?}"),
+        }
+    }
+    if json {
+        output::tasks_json(&cancelled)?;
+    } else {
+        output::tasks(&cancelled);
     }
     Ok(())
 }
@@ -658,11 +734,21 @@ async fn run_user(args: UserArgs, json: bool) -> Result<()> {
                 }
             }
         }
-        UserCommand::SetMailType { events } => Request::UserUpdateSelf {
-            email: None,
-            clear_email: false,
-            default_mail_events: Some(parse_mail_events(&events)?),
-        },
+        UserCommand::SetMailType { user, events } => {
+            let parsed = parse_mail_events(&events)?;
+            if let Some(username) = user {
+                Request::UserSetMailEvents {
+                    username,
+                    default_mail_events: parsed,
+                }
+            } else {
+                Request::UserUpdateSelf {
+                    email: None,
+                    clear_email: false,
+                    default_mail_events: Some(parsed),
+                }
+            }
+        }
         UserCommand::Ls => Request::UserList,
         UserCommand::Add {
             username,
@@ -1002,9 +1088,16 @@ mod tests {
         .unwrap();
         assert!(matches!(parsed.command, Command::Sub(_)));
 
-        let parsed = Cli::try_parse_from(["tri", "ls", "--mine", "-a", "--json"]).unwrap();
+        let parsed =
+            Cli::try_parse_from(["tri", "ls", "--mine", "-a", "-n", "20", "--json"]).unwrap();
         assert!(parsed.json);
         assert!(matches!(parsed.command, Command::Ls(_)));
+
+        let parsed = Cli::try_parse_from(["tri", "wait", "42", "--interval", "200"]).unwrap();
+        assert!(matches!(parsed.command, Command::Wait(_)));
+
+        let parsed = Cli::try_parse_from(["tri", "cancel", "1", "2", "3"]).unwrap();
+        assert!(matches!(parsed.command, Command::Cancel(_)));
 
         let parsed = Cli::try_parse_from(["tri", "show", "42", "--history"]).unwrap();
         assert!(matches!(parsed.command, Command::Show(_)));
@@ -1013,6 +1106,17 @@ mod tests {
         assert!(matches!(parsed.command, Command::Node(_)));
 
         let parsed = Cli::try_parse_from(["tri", "user", "ls"]).unwrap();
+        assert!(matches!(parsed.command, Command::User(_)));
+
+        let parsed = Cli::try_parse_from([
+            "tri",
+            "user",
+            "set-mail-type",
+            "--user",
+            "alice",
+            "end,fail",
+        ])
+        .unwrap();
         assert!(matches!(parsed.command, Command::User(_)));
 
         let parsed = Cli::try_parse_from([

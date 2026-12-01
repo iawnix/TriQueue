@@ -29,6 +29,9 @@ impl Store {
             .with_context(|| format!("opening database {}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;
+             PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS tasks (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                spec_json TEXT NOT NULL,
@@ -316,35 +319,63 @@ impl Store {
     }
 
     pub fn list(&self, state: Option<&str>) -> Result<Vec<Task>> {
-        self.list_filtered(state, None)
+        self.list_filtered(state, None, false, None)
     }
 
-    pub fn list_filtered(&self, state: Option<&str>, owner: Option<&str>) -> Result<Vec<Task>> {
+    /// Return only tasks that are queued (`wait`) or currently reserve node resources
+    /// (`run`, `unknown`, or unconfirmed `cancel`). Avoids scanning historical terminal rows
+    /// on high-frequency scheduler polls and node status queries.
+    pub fn list_active(&self) -> Result<Vec<Task>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let tasks = match (state, owner) {
-            (Some(state), Some(owner)) => {
-                let mut stmt =
-                    conn.prepare("SELECT * FROM tasks WHERE state=?1 AND owner=?2 ORDER BY id")?;
-                let rows = stmt.query_map(params![state, owner], row_to_task)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            }
-            (Some(state), None) => {
-                let mut stmt = conn.prepare("SELECT * FROM tasks WHERE state=?1 ORDER BY id")?;
-                let rows = stmt.query_map(params![state], row_to_task)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            }
-            (None, Some(owner)) => {
-                let mut stmt = conn.prepare("SELECT * FROM tasks WHERE owner=?1 ORDER BY id")?;
-                let rows = stmt.query_map(params![owner], row_to_task)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            }
-            (None, None) => {
-                let mut stmt = conn.prepare("SELECT * FROM tasks ORDER BY id")?;
-                let rows = stmt.query_map([], row_to_task)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            }
+        let mut stmt = conn.prepare(
+            "SELECT * FROM tasks
+             WHERE state IN ('wait', 'run', 'unknown')
+                OR (state = 'cancel' AND lease_id IS NOT NULL AND finished_at IS NULL)
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_filtered(
+        &self,
+        state: Option<&str>,
+        owner: Option<&str>,
+        active_only: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Task>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut clauses = Vec::new();
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(state) = state {
+            clauses.push("state = ?".to_owned());
+            bound.push(rusqlite::types::Value::Text(state.to_owned()));
+        } else if active_only {
+            clauses.push(
+                "(state IN ('wait', 'run', 'unknown') OR (state = 'cancel' AND lease_id IS NOT NULL AND finished_at IS NULL))"
+                    .to_owned(),
+            );
+        }
+        if let Some(owner) = owner {
+            clauses.push("owner = ?".to_owned());
+            bound.push(rusqlite::types::Value::Text(owner.to_owned()));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
         };
-        Ok(tasks)
+        let sql = if let Some(limit) = limit {
+            bound.push(rusqlite::types::Value::Integer(limit as i64));
+            format!(
+                "SELECT * FROM (SELECT * FROM tasks {where_sql} ORDER BY id DESC LIMIT ?) ORDER BY id"
+            )
+        } else {
+            format!("SELECT * FROM tasks {where_sql} ORDER BY id")
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), row_to_task)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn get(&self, id: TaskId) -> Result<Option<Task>> {
@@ -373,7 +404,8 @@ impl Store {
             |row| row.get(0),
         )?;
         let attempt = current_attempt.saturating_add(1);
-        let lease_id = format!("tri-{id}-attempt-{attempt}");
+        let token = crate::random_token_hex(16)?;
+        let lease_id = format!("tri-{id}-{attempt}-{token}");
         let lease_expires_at = (crate::now_seconds() + LEASE_SECONDS).to_string();
         let changed = conn.execute(
             "UPDATE tasks SET state='run', node=?1, assigned_cpus=?2, assigned_gpus=?3,
@@ -433,7 +465,8 @@ impl Store {
                     completion_reason='node_completion', recovery_pending=0
              WHERE id=?5 AND state IN ('run','unknown','cancel')
                AND lease_id=?6
-               AND attempt=?7",
+               AND attempt=?7
+               AND (?8 IS NULL OR node=?8)",
             params![
                 result.state.as_str(),
                 now_string(),
@@ -441,7 +474,8 @@ impl Store {
                 result.error,
                 result.id,
                 result.lease_id,
-                result.attempt
+                result.attempt,
+                result.node.as_deref()
             ],
         )?;
         drop(conn);
@@ -557,6 +591,50 @@ impl Store {
             ],
         )?;
         Ok((changed != 0, expired))
+    }
+
+    /// Renew all active task leases reported by `node` in a single transaction after
+    /// one expiry sweep, returning `(cancelled_task_ids, expired_tasks)`.
+    pub fn renew_leases_batch(
+        &self,
+        node: &str,
+        leases: &[(TaskId, &str)],
+    ) -> Result<(Vec<TaskId>, Vec<Task>)> {
+        if leases.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let now = crate::now_seconds();
+        let expired = self.reap_expired(now)?;
+        let new_expiry = (now + LEASE_SECONDS).to_string();
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut cancelled = Vec::new();
+        {
+            let mut update_stmt = tx.prepare_cached(
+                "UPDATE tasks SET lease_expires_at=?1,
+                        state=CASE WHEN state='unknown' THEN 'run' ELSE state END,
+                        error=CASE WHEN recovery_pending=1 THEN NULL ELSE error END,
+                        recovery_pending=0
+                 WHERE id=?2 AND node=?3 AND state IN ('run','unknown','cancel')
+                   AND lease_id=?4 AND finished_at IS NULL",
+            )?;
+            let mut state_stmt = tx.prepare_cached(
+                "SELECT state FROM tasks WHERE id=?1 AND node=?2 AND lease_id=?3",
+            )?;
+            for &(id, lease_id) in leases {
+                let changed = update_stmt.execute(params![&new_expiry, id, node, lease_id])?;
+                if changed > 0
+                    && let Some(state) = state_stmt
+                        .query_row(params![id, node, lease_id], |row| row.get::<_, String>(0))
+                        .optional()?
+                    && state == "cancel"
+                {
+                    cancelled.push(id);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((cancelled, expired))
     }
 
     pub fn reap_expired(&self, now: u64) -> Result<Vec<Task>> {
@@ -824,6 +902,26 @@ impl Store {
         let changed = conn.execute(
             "UPDATE users SET email=?1, updated_at=?2 WHERE username=?3",
             params![email, now_string(), username],
+        )?;
+        anyhow::ensure!(changed > 0, "user {username:?} does not exist");
+        Ok(conn.query_row(
+            "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
+             FROM users WHERE username=?1",
+            params![username],
+            row_to_user,
+        )?)
+    }
+
+    pub fn set_user_mail_events(
+        &self,
+        username: &str,
+        default_mail_events: &[String],
+    ) -> Result<UserInfo> {
+        let normalized = normalize_mail_events(default_mail_events)?.join(",");
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE users SET default_mail_events=?1, updated_at=?2 WHERE username=?3",
+            params![normalized, now_string(), username],
         )?;
         anyhow::ensure!(changed > 0, "user {username:?} does not exist");
         Ok(conn.query_row(
@@ -1219,6 +1317,7 @@ mod tests {
         store
             .complete(&TaskResult {
                 id: task.id,
+                node: Some("fed2".into()),
                 state: TaskState::Done,
                 exit_code: Some(0),
                 error: None,
@@ -1269,6 +1368,7 @@ mod tests {
         let finished = store
             .complete(&TaskResult {
                 id: task.id,
+                node: Some("fed1".into()),
                 state: TaskState::Fail,
                 exit_code: Some(143),
                 error: Some("terminated".into()),
@@ -1331,6 +1431,7 @@ mod tests {
         // A delayed report for this exact cancelled attempt confirms stopping.
         let mut result = TaskResult {
             id: task.id,
+            node: Some("fed1".into()),
             state: TaskState::Cancel,
             exit_code: None,
             error: None,
@@ -1404,6 +1505,7 @@ mod tests {
         store
             .complete(&TaskResult {
                 id: first.id,
+                node: Some("fed1".into()),
                 state: TaskState::Done,
                 exit_code: Some(0),
                 error: None,
@@ -1611,6 +1713,7 @@ mod tests {
         store
             .complete(&TaskResult {
                 id: first.id,
+                node: Some("fed1".into()),
                 state: TaskState::Done,
                 exit_code: Some(0),
                 error: None,
@@ -1807,6 +1910,7 @@ mod tests {
         let finished = store
             .complete(&TaskResult {
                 id: task.id,
+                node: Some("fed1".into()),
                 state: TaskState::TimedOut,
                 exit_code: None,
                 error: Some("task exceeded RuntimeMaxSec".into()),

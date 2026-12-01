@@ -95,9 +95,10 @@ impl ExecutionMode {
     fn resolve_task_user(&self, owner: Option<&str>) -> Result<Option<String>> {
         match self {
             Self::UserManager { current_user } => {
-                if let Some(owner) = owner
-                    && let Some(current) = current_user.as_deref()
-                {
+                if let Some(owner) = owner {
+                    let current = current_user.as_deref().context(
+                        "cannot determine local username to verify task owner in user mode",
+                    )?;
                     anyhow::ensure!(
                         owner == current,
                         "user-mode node only accepts tasks for {current}, got {owner}"
@@ -149,11 +150,25 @@ impl ExecutionMode {
                 ..
             } => {
                 let mut caps = vec!["multi_user".to_owned()];
+                let mut users = std::collections::BTreeSet::new();
                 for user in allow_users {
-                    caps.push(format!("allow_user:{user}"));
+                    users.insert(user.clone());
                 }
+                let mut resolved_group = None;
                 if let Some(group) = allow_group {
+                    if let Ok(members) = tri::group_members(group) {
+                        for member in members {
+                            users.insert(member);
+                        }
+                        resolved_group = Some(group.clone());
+                    }
                     caps.push(format!("allow_group:{group}"));
+                    if let Some(resolved) = resolved_group {
+                        caps.push(format!("allow_group_resolved:{resolved}"));
+                    }
+                }
+                for user in users {
+                    caps.push(format!("allow_user:{user}"));
                 }
                 caps
             }
@@ -170,11 +185,10 @@ fn execution_mode() -> &'static ExecutionMode {
 }
 
 fn verify_non_root_account(user: &str) -> Result<()> {
-    let output = std::process::Command::new("id")
-        .args(["-u", "--", user])
-        .output()?;
+    let (uid, _) = tri::lookup_user_ids(user)
+        .with_context(|| format!("account {user:?} must name an existing non-root user"))?;
     anyhow::ensure!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() != "0",
+        uid != 0,
         "account {user:?} must name an existing non-root user"
     );
     Ok(())
@@ -200,53 +214,159 @@ fn systemctl_command() -> Command {
     command
 }
 
-fn create_directory_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
+async fn create_directory_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
     if let Some(user) = user {
-        let status = std::process::Command::new("runuser")
+        let status = Command::new("runuser")
             .args(["-u", user, "--", "mkdir", "-p", "--"])
             .arg(path)
-            .status()?;
+            .status()
+            .await?;
         anyhow::ensure!(
             status.success(),
             "task account {user} cannot create {}",
             path.display()
         );
     } else {
-        std::fs::create_dir_all(path)?;
+        tokio::fs::create_dir_all(path).await?;
     }
     Ok(())
 }
 
-fn ensure_multi_user_scratch_owner_dir(scratch_root: &str, owner: &str) -> Result<()> {
-    let owner_dir = std::path::Path::new(scratch_root).join(owner);
-    let group_output = std::process::Command::new("id")
-        .args(["-gn", "--", owner])
-        .output()?;
+fn ensure_safe_multi_user_scratch_root(path: &std::path::Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "scratch root {} must be a real directory (not a symlink)",
+                path.display()
+            );
+            anyhow::ensure!(
+                meta.uid() == 0,
+                "refusing to use multi-user scratch root {} owned by uid {} (must be owned by root)",
+                path.display(),
+                meta.uid()
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("creating scratch root {}", path.display()))?;
+        }
+        Err(error) => return Err(error).context("inspecting scratch root"),
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("opening scratch root {}", path.display()))?;
+    let meta = dir.metadata()?;
     anyhow::ensure!(
-        group_output.status.success(),
-        "could not resolve primary group for {owner}"
+        meta.uid() == 0,
+        "scratch root {} must be owned by root",
+        path.display()
     );
-    let group = String::from_utf8_lossy(&group_output.stdout)
-        .trim()
-        .to_owned();
-    let status = std::process::Command::new("install")
-        .args(["-d", "-m", "0700", "-o", owner, "-g", &group, "--"])
-        .arg(&owner_dir)
-        .status()?;
+    let rc = unsafe { libc::fchmod(dir.as_raw_fd(), 0o755) };
     anyhow::ensure!(
-        status.success(),
-        "could not prepare private scratch directory {}",
-        owner_dir.display()
+        rc == 0,
+        "failed to set mode 0755 on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
     );
     Ok(())
 }
 
-fn remove_scratch_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
+fn ensure_multi_user_scratch_owner_dir(scratch_root: &str, owner: &str) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    ensure_safe_multi_user_scratch_root(std::path::Path::new(scratch_root))?;
+    let (uid, gid) = tri::lookup_user_ids(owner)?;
+    anyhow::ensure!(uid != 0, "cannot prepare scratch directory for root");
+    let owner_dir = std::path::Path::new(scratch_root).join(owner);
+    match std::fs::create_dir(&owner_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("creating private scratch directory {}", owner_dir.display())
+            });
+        }
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&owner_dir)
+        .with_context(|| format!("opening private scratch directory {}", owner_dir.display()))?;
+    let meta = dir.metadata()?;
+    anyhow::ensure!(
+        meta.uid() == 0 || meta.uid() == uid,
+        "private scratch directory {} has unexpected owner uid {} (expected root or {uid})",
+        owner_dir.display(),
+        meta.uid()
+    );
+    let rc = unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) };
+    anyhow::ensure!(
+        rc == 0,
+        "failed to chown {}: {}",
+        owner_dir.display(),
+        std::io::Error::last_os_error()
+    );
+    let rc = unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
+    anyhow::ensure!(
+        rc == 0,
+        "failed to chmod {}: {}",
+        owner_dir.display(),
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+fn write_limits_file(
+    scratch: &std::path::Path,
+    task_id: TaskId,
+    attempt: u32,
+    limits: &tri::resources::Limits,
+    run_user: Option<&str>,
+) -> Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = scratch.join(format!(".tri-limits-{task_id}-{attempt}.json"));
+    let _ = std::fs::remove_file(&path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("creating private limits file {}", path.display()))?;
+    if let Some(user) = run_user {
+        let (uid, gid) = tri::lookup_user_ids(user)?;
+        anyhow::ensure!(uid != 0, "cannot chown limits file to root");
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        anyhow::ensure!(
+            rc == 0,
+            "failed to chown limits file {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    let payload = serde_json::to_vec(limits)?;
+    file.write_all(&payload)?;
+    file.flush()?;
+    Ok(path)
+}
+
+async fn remove_scratch_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
     if let Some(user) = user {
-        let status = std::process::Command::new("runuser")
+        let status = Command::new("runuser")
             .args(["-u", user, "--", "rm", "-rf", "--"])
             .arg(path)
-            .status()?;
+            .status()
+            .await?;
         anyhow::ensure!(
             status.success(),
             "task account {user} cannot remove {}",
@@ -255,7 +375,7 @@ fn remove_scratch_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
     } else if execution_mode().is_system_manager() {
         // Never remove user-associated paths directly as root if no valid task user was resolved.
         return Ok(());
-    } else if let Err(error) = std::fs::remove_dir_all(path)
+    } else if let Err(error) = tokio::fs::remove_dir_all(path).await
         && error.kind() != std::io::ErrorKind::NotFound
     {
         return Err(error.into());
@@ -264,15 +384,7 @@ fn remove_scratch_as(path: &std::path::Path, user: Option<&str>) -> Result<()> {
 }
 
 fn current_process_username() -> Option<String> {
-    let output = std::process::Command::new("id")
-        .args(["-un"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!name.is_empty()).then_some(name)
+    tri::resolve_uid_username(unsafe { libc::geteuid() }).ok()
 }
 
 struct LocalTask {
@@ -322,9 +434,6 @@ impl Heartbeats {
                 let response = client::tcp(&Request::Heartbeat {
                     heartbeat: NodeHeartbeat {
                         name: node.clone(),
-                        cpu_used: running_tasks.iter().map(|task| task.cpu_count).sum(),
-                        memory_used: running_tasks.iter().map(|task| task.memory_bytes).sum(),
-                        gpu_used: running_tasks.iter().map(|task| task.gpu_count).sum(),
                         running_tasks,
                     },
                 })
@@ -354,9 +463,6 @@ impl Heartbeats {
                 task.id,
                 RunningTask {
                     id: task.id,
-                    cpu_count: task.spec.requested_cpu,
-                    memory_bytes: task.spec.requested_mem_bytes,
-                    gpu_count: task.spec.requested_gpus,
                     lease_id: task.lease_id.clone(),
                 },
             );
@@ -380,6 +486,13 @@ impl Drop for Heartbeats {
 async fn main() -> Result<()> {
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).is_some_and(|arg| arg == "__run-task") {
+        if raw.get(2).is_some_and(|arg| arg == "--limits-file") {
+            anyhow::ensure!(
+                raw.len() >= 6 && raw[4] == "--",
+                "invalid internal task invocation"
+            );
+            tri::resources::exec_guarded_from_file(std::path::Path::new(&raw[3]), &raw[5..]);
+        }
         anyhow::ensure!(
             raw.len() >= 5 && raw[3] == "--",
             "invalid internal task invocation"
@@ -443,21 +556,13 @@ async fn main() -> Result<()> {
     if !args.check {
         match execution_mode() {
             ExecutionMode::SystemMultiUser { .. } => {
-                std::fs::create_dir_all(&args.scratch)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &args.scratch,
-                        std::fs::Permissions::from_mode(0o755),
-                    );
-                }
+                ensure_safe_multi_user_scratch_root(std::path::Path::new(&args.scratch))?;
             }
             ExecutionMode::SystemSingleUser(user) => {
-                create_directory_as(std::path::Path::new(&args.scratch), Some(user))?;
+                create_directory_as(std::path::Path::new(&args.scratch), Some(user)).await?;
             }
             ExecutionMode::UserManager { .. } => {
-                create_directory_as(std::path::Path::new(&args.scratch), None)?;
+                create_directory_as(std::path::Path::new(&args.scratch), None).await?;
             }
         }
     }
@@ -508,6 +613,7 @@ async fn main() -> Result<()> {
     {
         tracing::warn!(%error, "initial task reconciliation failed");
     }
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut next_registration = Instant::now() + Duration::from_secs(10);
     loop {
         for local in running.values_mut() {
@@ -593,6 +699,7 @@ async fn main() -> Result<()> {
             let response = client::tcp(&Request::Complete {
                 result: TaskResult {
                     id: *id,
+                    node: Some(node_name.clone()),
                     state: result.state.clone(),
                     exit_code: result.exit_code,
                     error: result.error.clone(),
@@ -614,7 +721,9 @@ async fn main() -> Result<()> {
         for id in acknowledged {
             if let Some(local) = running.remove(&id) {
                 heartbeats.forget(id);
-                if let Err(error) = remove_scratch_as(&local.scratch, local.run_user.as_deref()) {
+                if let Err(error) =
+                    remove_scratch_as(&local.scratch, local.run_user.as_deref()).await
+                {
                     tracing::warn!(task = id, %error, "failed to remove task scratch directory");
                 }
                 cleanup_task_unit(&local.unit).await;
@@ -721,8 +830,19 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        sleep(Duration::from_millis(250)).await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!(node = %node_name, "received SIGINT; shutting down tri-client");
+                break;
+            }
+            _ = sigterm.recv() => {
+                tracing::info!(node = %node_name, "received SIGTERM; shutting down tri-client");
+                break;
+            }
+            _ = sleep(Duration::from_millis(250)) => {}
+        }
     }
+    Ok(())
 }
 
 fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
@@ -903,17 +1023,17 @@ async fn spawn_task(
     {
         ensure_multi_user_scratch_owner_dir(scratch_root, owner)?;
     }
-    create_directory_as(&scratch, run_user.as_deref())?;
+    create_directory_as(&scratch, run_user.as_deref()).await?;
     if let Some(parent) = std::path::Path::new(&task.stdout_path).parent()
         && !parent.as_os_str().is_empty()
     {
-        create_directory_as(parent, run_user.as_deref())?;
+        create_directory_as(parent, run_user.as_deref()).await?;
     }
     if task.stderr_path != task.stdout_path
         && let Some(parent) = std::path::Path::new(&task.stderr_path).parent()
         && !parent.as_os_str().is_empty()
     {
-        create_directory_as(parent, run_user.as_deref())?;
+        create_directory_as(parent, run_user.as_deref()).await?;
     }
     let workdir = if task.spec.scratch_cwd {
         scratch.clone()
@@ -994,7 +1114,7 @@ async fn spawn_task(
         for device in tri::resources::gpu_support_devices() {
             command.args(["--property", &format!("DeviceAllow={device} rwm")]);
         }
-        for index in parse_resource_set(gpus) {
+        for index in tri::resources::parse_set(gpus)? {
             let device = gpu_devices
                 .get(index as usize)
                 .with_context(|| format!("no device path configured for GPU {index}"))?;
@@ -1018,23 +1138,38 @@ async fn spawn_task(
         tri::resources::parse_set(gpus)?.len() == task.spec.requested_gpus as usize,
         "GPU assignment does not match reservation"
     );
+    // Write Limits (including user environment variables) to a private 0600 file
+    // rather than argv so secrets are never exposed via /proc/<pid>/cmdline or systemd.
+    let limits_path = write_limits_file(
+        &scratch,
+        task.id,
+        task.attempt,
+        &limits,
+        run_user.as_deref(),
+    )?;
     // Reuse this executable so installation does not require another helper.
     command.arg(std::env::current_exe()?);
     command
         .arg("__run-task")
-        .arg(serde_json::to_string(&limits)?)
+        .arg("--limits-file")
+        .arg(&limits_path)
         .arg("--");
     command.args(&task.spec.command);
-    let status = command
-        .status()
-        .await
-        .with_context(|| format!("starting task service for {}", task.id))?;
-    anyhow::ensure!(
-        status.success(),
-        "systemd-run could not start task {} (status {})",
-        task.id,
-        status
-    );
+    let status = match command.status().await {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = std::fs::remove_file(&limits_path);
+            return Err(error).with_context(|| format!("starting task service for {}", task.id));
+        }
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&limits_path);
+        anyhow::bail!(
+            "systemd-run could not start task {} (status {})",
+            task.id,
+            status
+        );
+    }
     Ok(Some(LocalTask {
         task_id: task.id,
         run_user,
@@ -1253,20 +1388,6 @@ fn local_task_from_task(task: &tri::model::Task, unit: String, scratch_root: &st
     }
 }
 
-fn parse_resource_set(value: &str) -> Vec<u32> {
-    let mut result = Vec::new();
-    for part in value.split(',') {
-        if let Some((start, end)) = part.split_once('-') {
-            if let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) {
-                result.extend(start..=end);
-            }
-        } else if let Ok(index) = part.parse::<u32>() {
-            result.push(index);
-        }
-    }
-    result
-}
-
 fn standard_device_paths() -> [&'static str; 5] {
     [
         "/dev/null",
@@ -1433,12 +1554,6 @@ mod tests {
     }
 
     #[test]
-    fn expands_gpu_ranges() {
-        assert_eq!(parse_resource_set("0-1,3"), vec![0, 1, 3]);
-        assert!(parse_resource_set("").is_empty());
-    }
-
-    #[test]
     fn execution_mode_isolates_multi_user_scratch_and_capabilities() {
         let single = ExecutionMode::SystemSingleUser("alice".into());
         assert_eq!(single.capabilities(), vec!["task_user:alice"]);
@@ -1450,16 +1565,16 @@ mod tests {
 
         let multi = ExecutionMode::SystemMultiUser {
             allow_users: vec!["alice".into(), "bob".into()],
-            allow_group: Some("tri-users".into()),
+            allow_group: Some("tri-nonexistent-group-xyz".into()),
             check_user: Some("alice".into()),
         };
         assert_eq!(
             multi.capabilities(),
             vec![
                 "multi_user",
+                "allow_group:tri-nonexistent-group-xyz",
                 "allow_user:alice",
                 "allow_user:bob",
-                "allow_group:tri-users"
             ]
         );
         assert_eq!(

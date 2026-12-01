@@ -2,11 +2,14 @@
 
 For a new installation, follow the [deployment guide](../docs/deployment.md)
 and choose the system-managed service templates in [`system/`](system/)
-(`tri-server.service` for multi-user Unix socket + SMTP, and `tri-client.service`
-for resource enforcement and optional multi-user execution).
-[`install-system-client.sh`](install-system-client.sh)
-installs the single-user system client after a successful runtime check. User service templates in
-[`user/`](user/) require delegated controllers and effective device policies.
+(`tri-server.service` running as the low-privilege `tri` user for multi-user
+Unix socket + SMTP, and `tri-client.service` for resource enforcement and
+single- or multi-user execution).
+[`install-system-server.sh`](install-system-server.sh) installs `tri-server`
+and `tri`, and [`install-system-client.sh`](install-system-client.sh) installs
+the system compute client (single-user or `--multi-user`) after a successful
+runtime check. User service templates in [`user/`](user/) require delegated
+controllers and effective device policies.
 
 ## Original FED1/FED2 deployment
 

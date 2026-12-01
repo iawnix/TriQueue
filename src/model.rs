@@ -310,10 +310,6 @@ pub struct NodeInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunningTask {
     pub id: TaskId,
-    pub cpu_count: u32,
-    pub memory_bytes: u64,
-    #[serde(default)]
-    pub gpu_count: u32,
     #[serde(default)]
     pub lease_id: Option<String>,
 }
@@ -343,10 +339,6 @@ pub struct ObservedUnit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeHeartbeat {
     pub name: String,
-    pub cpu_used: u32,
-    pub memory_used: u64,
-    #[serde(default)]
-    pub gpu_used: u32,
     pub running_tasks: Vec<RunningTask>,
 }
 
@@ -360,6 +352,8 @@ pub struct TaskAssignment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskResult {
     pub id: TaskId,
+    #[serde(default)]
+    pub node: Option<String>,
     pub state: TaskState,
     pub exit_code: Option<i32>,
     pub error: Option<String>,

@@ -125,10 +125,11 @@ foreground client and server with Ctrl-C in their respective terminals.
 | Command | Purpose |
 | --- | --- |
 | `tri sub` | Submit a command or job script (alias: `submit`) |
-| `tri ls` | Show the active queue (`--all` for full history, `--mine` / `--user`) |
+| `tri ls` | Show the active queue (`--all`, `--limit`, `--mine`, `--user`) |
 | `tri show` | Inspect one task, attempt history, or events (alias: `stat`) |
 | `tri log` | Read or follow (`-f`) task output |
-| `tri cancel` | Request task cancellation (alias: `del`) |
+| `tri wait` | Wait until a task finishes (exits non-zero unless `done`) |
+| `tri cancel` | Request cancellation of one or more tasks (alias: `del`) |
 | `tri top` | Open the interactive terminal dashboard |
 | `tri node` | List compute nodes and check runtime capabilities |
 | `tri user` | View/update your profile or manage users (admin) |

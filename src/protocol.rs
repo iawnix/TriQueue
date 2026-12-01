@@ -3,7 +3,7 @@ use crate::model::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub fn capabilities() -> Vec<String> {
     [
@@ -20,11 +20,90 @@ pub fn capabilities() -> Vec<String> {
         "attempt_history",
         "fragmented_cpu_allocation",
         "multi_user",
+        "structured_errors",
+        "server_side_list_filter",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect()
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NotFound,
+    PermissionDenied,
+    InvalidRequest,
+    Conflict,
+    RequestIdReused,
+    ExternalIdConflict,
+    Unavailable,
+    Internal,
+}
+
+impl ErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::PermissionDenied => "permission_denied",
+            Self::InvalidRequest => "invalid_request",
+            Self::Conflict => "conflict",
+            Self::RequestIdReused => "request_id_reused",
+            Self::ExternalIdConflict => "external_id_conflict",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl ApiError {
+    pub fn new(code: ErrorCode, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable,
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message, false)
+    }
+
+    pub fn permission_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PermissionDenied, message, false)
+    }
+
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidRequest, message, false)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message, false)
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, message, true)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message, true)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -45,6 +124,10 @@ pub enum Request {
         owner: Option<String>,
         #[serde(default)]
         mine: bool,
+        #[serde(default)]
+        active_only: bool,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     Get {
         id: TaskId,
@@ -95,6 +178,10 @@ pub enum Request {
         username: String,
         #[serde(default)]
         email: Option<String>,
+    },
+    UserSetMailEvents {
+        username: String,
+        default_mail_events: Vec<String>,
     },
     UserSetEnabled {
         username: String,
@@ -152,5 +239,5 @@ pub enum Response {
     Cleaned {
         removed: usize,
     },
-    Error(String),
+    Error(ApiError),
 }

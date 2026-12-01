@@ -91,25 +91,45 @@ where
                 "protocol version mismatch: server={protocol_version}, client={PROTOCOL_VERSION}"
             );
         }
-        Response::Error(message) => anyhow::bail!("{message}"),
+        Response::Error(api_error) => return Err(anyhow::Error::new(api_error)),
         _ => anyhow::bail!("server did not return a protocol hello"),
     }
     let response = read_response(&mut reader).await?;
-    if let Response::Error(message) = &response {
-        anyhow::bail!("{message}");
+    if let Response::Error(api_error) = response {
+        return Err(anyhow::Error::new(api_error));
     }
     Ok(response)
 }
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 async fn read_response<R>(reader: &mut BufReader<R>) -> Result<Response>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
+    let mut buf = Vec::new();
+    let mut found_newline = false;
+    while !found_newline {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let (take, hit_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        anyhow::ensure!(
+            buf.len() + take <= MAX_RESPONSE_BYTES,
+            "response exceeds maximum size of {MAX_RESPONSE_BYTES} bytes"
+        );
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        found_newline = hit_newline;
+    }
     anyhow::ensure!(
-        !line.is_empty(),
+        !buf.is_empty(),
         "server closed the connection without a response"
     );
+    let line = std::str::from_utf8(&buf).context("response is not valid UTF-8")?;
     Ok(serde_json::from_str(line.trim())?)
 }
