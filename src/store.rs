@@ -670,6 +670,7 @@ impl Store {
     }
 
     pub fn reap_expired(&self, now: u64) -> Result<Vec<Task>> {
+        let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let expired = {
@@ -677,7 +678,7 @@ impl Store {
                 "SELECT * FROM tasks WHERE state IN ('run','cancel')
                  AND lease_expires_at IS NOT NULL AND CAST(lease_expires_at AS INTEGER) < ?1",
             )?;
-            stmt.query_map(params![now], row_to_task)?
+            stmt.query_map(params![now_i64], row_to_task)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         tx.execute(
@@ -686,7 +687,7 @@ impl Store {
                     error='node heartbeat expired; execution not confirmed stopped'
              WHERE state IN ('run','cancel') AND lease_expires_at IS NOT NULL
                AND CAST(lease_expires_at AS INTEGER) < ?1",
-            params![now],
+            params![now_i64],
         )?;
         tx.commit()?;
         for task in &expired {
