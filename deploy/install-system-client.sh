@@ -35,8 +35,19 @@ command -v runuser >/dev/null
 
 env_value() {
   local key=$1
-  grep -E "^[[:space:]]*${key}=" "$config_source" | tail -n 1 | sed -E "s/^[[:space:]]*${key}=//; s/^[\"']//; s/[\"']$//" || true
+  grep -E "^[[:space:]]*${key}=" "$config_source" | tail -n 1 | sed -E "s/^[[:space:]]*${key}=//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/^[\"']//; s/[\"']$//; s/^[[:space:]]+//; s/[[:space:]]+$//" || true
 }
+
+# A root-owned client refuses plaintext to a remote server; fail before installing.
+server_addr=$(env_value TRI_SERVER_ADDR)
+if [[ -n "$server_addr" && ! "$server_addr" =~ ^(127\.[0-9]+\.[0-9]+\.[0-9]+:|\[::1\]:) ]] \
+  && [[ -z "$(env_value TRI_TLS_SERVER_FINGERPRINT)$(env_value TRI_TLS_CA)" ]] \
+  && [[ ! "$(env_value TRI_ALLOW_INSECURE_TRANSPORT)" =~ ^(1|true|yes)$ ]]; then
+  echo "CLIENT_ENV_FILE points at remote server $server_addr without TLS." >&2
+  echo 'Set TRI_TLS_SERVER_FINGERPRINT (see deploy/gen-tls-cert.sh) or TRI_TLS_CA,' >&2
+  echo 'or TRI_ALLOW_INSECURE_TRANSPORT=1 only if the link is already encrypted (e.g. WireGuard).' >&2
+  exit 1
+fi
 
 account_uid=''
 probe_args=()
@@ -121,7 +132,7 @@ if command -v selinuxenabled >/dev/null && selinuxenabled; then
   restorecon -F -- /usr/local/bin/tri-client
 fi
 
-install -d -m 700 /etc/tri
+install -d -m 755 -o root -g root /etc/tri
 config_tmp=$(mktemp /etc/tri/client.env.XXXXXX)
 if [[ "$mode" == "single" ]]; then
   # The source uses systemd EnvironmentFile syntax, not executable shell syntax.

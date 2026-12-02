@@ -1,0 +1,4 @@
+# Server host: export only the two intended paths to the peer compute host.
+# Replace SOFT_DIR, DATA_DIR, and PEER_IP (setup-server-host.sh does this for you).
+SOFT_DIR PEER_IP(ro,sync,root_squash)
+DATA_DIR PEER_IP(rw,sync,root_squash)

@@ -194,11 +194,23 @@ The `TIME` column in `tri ls` shows elapsed runtime as `HH:MM:SS`, or
 `D-HH:MM:SS` for jobs lasting more than a day. Tasks that have not started show
 `--`. `tri cancel` accepts multiple task IDs (`tri cancel 10 11 12`), and
 `tri wait <ID>` blocks until the task reaches a terminal state (exiting `0`
-only on `done`). In `tri top`, use `j`/`k` or arrow keys to select a task,
-`Enter`/`d` to inspect task details, `a` to toggle active-only vs. all tasks,
-`m` to toggle between all users and only your own tasks, `c` (followed by
-`y`/`Enter` to confirm) to request cancellation, `r` to refresh, and `q` or
-Escape to quit.
+only on `done`).
+
+`tri top` opens a dashboard that refreshes in the background every 1.5 seconds
+(a slow server never freezes it). It starts with active tasks; press `a` to
+switch to the most recent 500 tasks of any state. Keys:
+
+| Key | Action |
+| --- | --- |
+| `↑`/`↓`, `j`/`k` | Move the selection |
+| `PgUp`/`PgDn`, `Home`/`End` (`g`/`G`) | Move a page, or to the first/last task |
+| `Enter` / `d` | Task details |
+| `l` | Follow the task's stdout log (read from this host; needs shared storage) |
+| `c`, then `y`/`Enter` | Request cancellation |
+| `a` / `m` | Toggle active vs. recent tasks / all users vs. only yours |
+| `r` | Refresh now |
+| `?` | Show the key list |
+| `q` / `Esc` | Quit, or close a popup |
 
 ## Multi-user accounts and email notifications
 
@@ -225,9 +237,10 @@ tri sub --mail-type all -- python3 train.py
 ```
 
 Supported notification events are `begin`, `end`, `fail`, `cancel`, `all`, and
-`none`. Regular users can view all queued jobs (other users' environment
-variables are hidden), filter with `--mine` or `--user`, and cancel only their
-own tasks.
+`none`. Regular users can view all queued jobs, filter with `--mine` or
+`--user`, and cancel only their own tasks. For other users' tasks they see the
+name, owner, state, resources, node, and times; commands, working directories,
+environment variables, and log paths are shown as hidden.
 
 Cancellation of a running task is asynchronous. Check `cancel_confirmed` before
 assuming it has stopped; see [cancellation semantics](reference.md#cancellation-and-resource-reservations).

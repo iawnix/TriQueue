@@ -11,7 +11,12 @@ Use a current stable Rust toolchain and a C compiler/linker on Linux:
 cargo build --locked --bins
 cargo test --locked
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 ```
+
+CI runs the same checks on every push and pull request
+(`.github/workflows/ci.yml`). The TLS end-to-end test needs `openssl` on `PATH`
+and is skipped without it.
 
 The tests cover queue storage, scheduling, protocol behavior, and client
 cancellation. The cancellation integration test uses fake systemd commands;
@@ -27,7 +32,11 @@ as root with `--task-user ACCOUNT --check` and representative queue tasks.
 | Path | Responsibility |
 | --- | --- |
 | `src/bin/` | CLI entry points, server launcher, and compute client |
-| `src/server.rs` | Request handling and scheduling |
+| `src/server/mod.rs` | Request handling, RBAC, and node RPCs |
+| `src/server/rpc.rs` | Connection handling, node authentication, limits, and error mapping |
+| `src/server/scheduler.rs` | Placement helpers and scheduling policy (fair share, caps, reservation) |
+| `src/server/tests.rs` | Server unit tests |
+| `src/tls.rs` | TLS for the compute-node channel |
 | `src/store.rs` | SQLite persistence, users, notifications outbox, attempts, and leases |
 | `src/mailer.rs` | SMTP transport, email formatting, rate limiting, and outbox worker |
 | `src/model.rs`, `src/protocol.rs` | Shared types and wire protocol |
@@ -36,13 +45,16 @@ as root with `--task-user ACCOUNT --check` and representative queue tasks.
 | `tests/` | Integration tests |
 | `src/resources.rs` | Kernel limit verification and guarded execution |
 | `deploy/user/`, `deploy/system/` | User and system service templates |
+| `deploy/examples/` | Parameterized example deployments |
 | `docs/` | User, deployment, and reference documentation |
 
 ## Submit a change
 
 Keep pull requests focused on one problem. Explain the behavior before and
 after the change and how you checked it. Add regression coverage for behavior
-changes where practical, and update the relevant documentation when changing
+changes where practical. Errors a client should act on are created with
+`api_ensure!`/`api_bail!` and a specific error code; anything else is reported as
+`internal`. Update the relevant documentation when changing
 commands, configuration, task states, or protocol fields.
 
 For bug reports, include the revision, Linux and systemd versions, commands

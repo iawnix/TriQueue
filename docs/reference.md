@@ -9,11 +9,15 @@ See the [usage guide](usage.md) for examples and the
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, or `/tmp/tri.sock` if unset | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
+| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, `/run/user/<uid>/tri/server.sock`, then `/run/tri/server.sock` (CLI fallback) | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
 | `TRI_SOCKET_MODE` | `0600` | Octal permission mode for the server Unix socket (e.g. `0666` or `0660` for multi-user) |
 | `TRI_SERVER_ADDR` | `127.0.0.1:7400` | Server TCP bind address and destination for compute clients |
 | `TRI_NODE_TOKEN` | Unset (falls back to `TRI_AUTH_TOKEN`) | Shared token for compute-node TCP authentication (required when binding non-loopback) |
+| `TRI_NODE_TOKENS_FILE` | Unset | File of `<node-name> <token>` lines (mode `0600`, tokens ≥ 32 chars). A node using one of these tokens may only register, poll, heartbeat, and complete as that name |
 | `TRI_ALLOW_UNAUTHENTICATED_TCP` | Unset | Set to `1` to explicitly override fail-closed non-loopback TCP check (testing only) |
+| `TRI_TLS_CERT` / `TRI_TLS_KEY` | Unset | PEM certificate chain and private key; enables TLS on the node port. The server logs the certificate's SHA-256 fingerprint at startup |
+| `TRI_USER_MAX_CPUS` / `TRI_USER_MAX_GPUS` | Unset (unlimited) | Most CPUs / GPUs one user may hold at once across the cluster |
+| `TRI_RESERVE_AFTER_SECONDS` | `600` | After this wait, the oldest ready task stops smaller tasks from backfilling nodes it fits on; `0` disables |
 | `TRI_ADMINS` | Unset | Comma-separated usernames bootstrapped as enabled `admin` users on server startup |
 | `TRI_SMTP_HOST` | Unset | SMTP server host; unset disables email notifications |
 | `TRI_SMTP_PORT` | `587` (`465` for `smtps`, `25` for `none`) | SMTP server port |
@@ -26,6 +30,15 @@ See the [usage guide](usage.md) for examples and the
 | `TRI_DATA_DIR` | `./data` | Server data directory and fallback log base |
 | `TRI_DB` | `TRI_DATA_DIR/tri.db` | SQLite database path |
 | `RUST_LOG` | `tri=info` | Logging filter for server and compute client |
+
+Compute clients use these to authenticate the server (TLS):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TRI_TLS_SERVER_FINGERPRINT` | Unset | Pin the server certificate by SHA-256 fingerprint (colons optional). Takes precedence over `TRI_TLS_CA` |
+| `TRI_TLS_CA` | Unset | PEM CA bundle used to verify the server certificate chain and name |
+| `TRI_TLS_SERVER_NAME` | Host part of `TRI_SERVER_ADDR` | Name checked against the certificate when using `TRI_TLS_CA` |
+| `TRI_ALLOW_INSECURE_TRANSPORT` | Unset | Set to `1` to let a root-owned client use plaintext TCP to a non-loopback server (only on an already-encrypted link such as WireGuard) |
 
 Use absolute paths for persistent services. Compute clients connect over TCP
 and can only issue node RPCs (`Register`, `Reconcile`, `Heartbeat`, `Poll`,
@@ -268,10 +281,12 @@ also removes its history and submission receipts.
 
 ## Protocol compatibility
 
-This release uses protocol version **3**. Back up the SQLite database with its
+This release uses protocol version **4**. The message format is unchanged by
+TLS: when `TRI_TLS_CERT`/`TRI_TLS_KEY` are set, the same newline-delimited JSON
+runs inside TLS on the node port, and plaintext clients are rejected. Back up the SQLite database with its
 SQLite backup mechanism (or stop the server before copying the database and
-WAL files). Upgrade the server, all clients, and CLI tools together. Version 1
-and version 2 clients cannot renew leases against a version 3 server; a partial
+WAL files). Upgrade the server, all clients, and CLI tools together. Earlier
+clients (versions 1–3) cannot renew leases against a version 4 server; a partial
 upgrade can leave nodes quarantined. Database migration happens automatically on
 startup. Do not roll back only the server binary against the migrated database.
 
@@ -280,8 +295,13 @@ version and returns server capabilities. A version mismatch produces an
 explicit error. Capability names cover features such as submission
 idempotency, dependencies, reconciliation, cancellation confirmation,
 `multi_user`, and dynamically advertised `smtp_notifications` (when SMTP is
-configured) and `tcp_auth_token` (when `TRI_NODE_TOKEN`/`TRI_AUTH_TOKEN` is
-configured).
+configured) and `tcp_auth_token` (when `TRI_NODE_TOKEN`/`TRI_AUTH_TOKEN` or
+`TRI_NODE_TOKENS_FILE` is configured).
+
+Error responses carry a `code` (`not_found`, `permission_denied`,
+`invalid_request`, `conflict`, `request_id_reused`, `external_id_conflict`,
+`unavailable`, `internal`) and a `retryable` flag. Integrations should branch on
+`code`, not on message text.
 
 The wire types are defined in [`src/protocol.rs`](../src/protocol.rs), task and
 node fields in [`src/model.rs`](../src/model.rs), and CLI JSON formatting in

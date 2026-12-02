@@ -16,7 +16,7 @@ fn node_auth_token() -> Option<String> {
 }
 
 pub async fn local(request: &Request) -> Result<Response> {
-    let socket = if std::env::var_os("TRI_SOCKET").is_some() {
+    let socket = if std::env::var_os("TRI_SOCKET").is_some_and(|v| !v.is_empty()) {
         socket_path()
     } else {
         let preferred = socket_path();
@@ -48,10 +48,37 @@ pub async fn local(request: &Request) -> Result<Response> {
 pub async fn tcp(request: &Request) -> Result<Response> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let addr = tcp_addr();
+        let tls = crate::tls::client_tls(&addr)?;
         let stream = TcpStream::connect(&addr)
             .await
             .with_context(|| format!("connecting to {addr}"))?;
-        exchange_with_token(stream, request, node_auth_token()).await
+        match tls {
+            Some(tls) => {
+                let stream = tls
+                    .connector
+                    .connect(tls.server_name.clone(), stream)
+                    .await
+                    .with_context(|| format!("TLS handshake with {addr}"))?;
+                exchange_with_token(stream, request, node_auth_token()).await
+            }
+            None => {
+                let is_root = unsafe { libc::geteuid() == 0 };
+                let insecure_ok = std::env::var("TRI_ALLOW_INSECURE_TRANSPORT")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                if is_root && !insecure_ok {
+                    let peer_ip = stream
+                        .peer_addr()
+                        .context("inspecting connected server address")?
+                        .ip();
+                    anyhow::ensure!(
+                        peer_ip.is_loopback(),
+                        "refusing plaintext connection from root client to non-loopback peer {peer_ip} ({addr}); configure TLS or set TRI_ALLOW_INSECURE_TRANSPORT=1"
+                    );
+                }
+                exchange_with_token(stream, request, node_auth_token()).await
+            }
+        }
     })
     .await
     .context("server request timed out after 5 seconds")?
@@ -130,6 +157,11 @@ where
         !buf.is_empty(),
         "server closed the connection without a response"
     );
+    // 0x15/0x16 are TLS alert/handshake records: the server expects TLS.
+    anyhow::ensure!(
+        !matches!(buf.first(), Some(0x15 | 0x16)),
+        "the server requires TLS; set TRI_TLS_SERVER_FINGERPRINT (printed by tri-server at startup) or TRI_TLS_CA"
+    );
     let line = std::str::from_utf8(&buf).context("response is not valid UTF-8")?;
-    Ok(serde_json::from_str(line.trim())?)
+    serde_json::from_str(line.trim()).context("invalid response from server")
 }

@@ -6,6 +6,7 @@ pub mod protocol;
 pub mod resources;
 pub mod server;
 pub mod store;
+pub mod tls;
 pub mod tui;
 
 use anyhow::{Context, Result};
@@ -13,13 +14,21 @@ use std::path::PathBuf;
 
 pub fn socket_path() -> PathBuf {
     std::env::var_os("TRI_SOCKET")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .map(|runtime| runtime.join("tri/server.sock"))
         })
-        .unwrap_or_else(|| PathBuf::from("/tmp/tri.sock"))
+        // Never fall back to a predictable path in a world-writable directory such as
+        // /tmp, where another local user could pre-create the socket and impersonate
+        // the server. /run/user/<uid> is private to the account.
+        .unwrap_or_else(|| {
+            let uid = unsafe { libc::geteuid() };
+            PathBuf::from(format!("/run/user/{uid}/tri/server.sock"))
+        })
 }
 
 pub fn tcp_addr() -> String {

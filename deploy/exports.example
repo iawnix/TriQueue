@@ -1,3 +1,0 @@
-# FED1: export only the two intended paths to FED2.
-/home/iaw/soft 192.168.31.18(ro,sync,root_squash)
-/DATA          192.168.31.18(rw,sync,root_squash)

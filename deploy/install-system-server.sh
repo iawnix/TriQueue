@@ -33,7 +33,7 @@ install -d -m 755 /usr/local/bin
 install -m 755 "$server_binary" /usr/local/bin/tri-server
 install -m 755 "$cli_binary" /usr/local/bin/tri
 
-install -d -m 750 -o root -g tri /etc/tri
+install -d -m 755 -o root -g root /etc/tri
 config_tmp=$(mktemp /etc/tri/server.env.XXXXXX)
 cleanup() {
   if [[ -n "${config_tmp:-}" && -f "$config_tmp" ]]; then
@@ -43,8 +43,8 @@ cleanup() {
 trap cleanup EXIT
 
 cp -- "$config_source" "$config_tmp"
-chown root:tri "$config_tmp"
-chmod 640 "$config_tmp"
+chown root:root "$config_tmp"
+chmod 600 "$config_tmp"
 mv -- "$config_tmp" /etc/tri/server.env
 config_tmp=''
 

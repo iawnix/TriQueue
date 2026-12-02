@@ -33,7 +33,10 @@ impl std::str::FromStr for UserRole {
         match value.trim().to_ascii_lowercase().as_str() {
             "admin" => Ok(Self::Admin),
             "user" => Ok(Self::User),
-            other => anyhow::bail!("invalid role {other:?}; expected 'admin' or 'user'"),
+            other => crate::api_bail!(
+                invalid_request,
+                "invalid role {other:?}; expected 'admin' or 'user'"
+            ),
         }
     }
 }
@@ -82,8 +85,9 @@ pub fn parse_mail_events(input: &str) -> anyhow::Result<Vec<String>> {
         }
         match token.as_str() {
             "none" => {
-                anyhow::ensure!(
+                crate::api_ensure!(
                     selected.is_empty(),
+                    invalid_request,
                     "'none' cannot be combined with other mail events"
                 );
                 return Ok(Vec::new());
@@ -105,7 +109,8 @@ pub fn parse_mail_events(input: &str) -> anyhow::Result<Vec<String>> {
             "cancel" => {
                 selected.insert("cancel");
             }
-            other => anyhow::bail!(
+            other => crate::api_bail!(
+                invalid_request,
                 "invalid mail event {other:?}; expected none, all, or a comma-separated list of begin,end,fail,cancel"
             ),
         }
@@ -134,19 +139,22 @@ pub fn format_mail_events(events: &[String]) -> String {
 
 pub fn validate_username(username: &str) -> anyhow::Result<()> {
     let trimmed = username.trim();
-    anyhow::ensure!(
+    crate::api_ensure!(
         !trimmed.is_empty() && trimmed == username,
+        invalid_request,
         "username must not be empty or contain leading/trailing whitespace"
     );
-    anyhow::ensure!(trimmed.len() <= 64, "username is too long");
-    anyhow::ensure!(
+    crate::api_ensure!(trimmed.len() <= 64, invalid_request, "username is too long");
+    crate::api_ensure!(
         trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')),
+        invalid_request,
         "username contains invalid characters"
     );
-    anyhow::ensure!(
+    crate::api_ensure!(
         trimmed != "root",
+        invalid_request,
         "root cannot be registered as a task user"
     );
     Ok(())
@@ -274,13 +282,29 @@ impl Task {
             && self.finished_at.is_none()
     }
 
-    /// Hide environment variables of other users' tasks from non-admin viewers.
+    /// Non-admin viewers see only scheduling metadata (name, owner, state, resources,
+    /// timing) for other users' tasks. Command lines, environment, paths, and lease
+    /// tokens often contain secrets or are capabilities, so they are withheld.
     pub fn redacted_for_viewer(&self, viewer: Option<&str>, is_admin: bool) -> Self {
         if is_admin || (viewer.is_some() && self.owner.as_deref() == viewer) {
             return self.clone();
         }
+        const HIDDEN: &str = "<hidden>";
         let mut copy = self.clone();
         copy.spec.env.clear();
+        copy.spec.command = vec![HIDDEN.to_owned()];
+        copy.spec.cwd = None;
+        copy.spec.output_path = None;
+        copy.spec.error_path = None;
+        copy.spec.external_id = None;
+        copy.external_id = None;
+        copy.stdout_path = HIDDEN.to_owned();
+        copy.stderr_path = HIDDEN.to_owned();
+        if copy.error.is_some() {
+            copy.error = Some(HIDDEN.to_owned());
+        }
+        copy.lease_id = None;
+        copy.lease_expires_at = None;
         copy
     }
 }
