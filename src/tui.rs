@@ -26,37 +26,62 @@ const RED: Color = Color::Rgb(235, 112, 112);
 const MUTED: Color = Color::Rgb(136, 145, 161);
 const PANEL: Color = Color::Rgb(43, 49, 62);
 
+/// Most recent tasks fetched in the "all" view; the active view is unbounded but small.
+const HISTORY_LIMIT: usize = 500;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
+const LOG_TAIL_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ViewFilter {
+    mine_only: bool,
+    active_only: bool,
+}
+
+/// One refresh result produced by the background fetcher.
+struct Snapshot {
+    filter: ViewFilter,
+    current_user: Option<String>,
+    tasks: Result<Vec<Task>, String>,
+    nodes: Result<Vec<NodeInfo>, String>,
+}
+
+enum Overlay {
+    None,
+    Detail,
+    Help,
+    Log {
+        task_id: TaskId,
+        path: String,
+        lines: Vec<String>,
+        error: Option<String>,
+    },
+}
+
 struct App {
     tasks: Vec<Task>,
     nodes: Vec<NodeInfo>,
     table_state: TableState,
     message: String,
     current_user: Option<String>,
-    mine_only: bool,
-    active_only: bool,
+    filter: ViewFilter,
     confirm_cancel: Option<TaskId>,
-    show_detail: bool,
+    overlay: Overlay,
+    page_size: usize,
 }
 
 impl App {
-    async fn refresh(&mut self) {
-        let mut error_message = None;
-        if self.current_user.is_none()
-            && let Ok(Response::User(user)) = client::local(&Request::UserWhoami).await
-        {
-            self.current_user = Some(user.username);
+    fn apply(&mut self, snapshot: Snapshot) {
+        // Ignore results fetched for a filter the user has since changed.
+        if snapshot.filter != self.filter {
+            return;
+        }
+        if snapshot.current_user.is_some() {
+            self.current_user = snapshot.current_user;
         }
         let prev_selected_id = self.selected_id();
-        match client::local(&Request::List {
-            state: None,
-            owner: None,
-            mine: self.mine_only,
-            active_only: self.active_only,
-            limit: None,
-        })
-        .await
-        {
-            Ok(Response::Tasks(mut tasks)) => {
+        let mut error_message = None;
+        match snapshot.tasks {
+            Ok(mut tasks) => {
                 tasks.sort_by(|left, right| {
                     state_rank(&left.state)
                         .cmp(&state_rank(&right.state))
@@ -64,23 +89,15 @@ impl App {
                 });
                 self.tasks = tasks;
             }
-            Ok(_) => error_message = Some("unexpected task list response".into()),
             Err(error) => error_message = Some(format!("refresh failed: {error}")),
         }
-        match client::local(&Request::Nodes).await {
-            Ok(Response::Nodes(nodes)) => {
+        match snapshot.nodes {
+            Ok(mut nodes) => {
+                nodes.sort_by(|left, right| left.name.cmp(&right.name));
                 self.nodes = nodes;
-                self.nodes.sort_by(|left, right| left.name.cmp(&right.name));
-            }
-            Ok(_) => {
-                if error_message.is_none() {
-                    error_message = Some("unexpected node list response".into());
-                }
             }
             Err(error) => {
-                if error_message.is_none() {
-                    error_message = Some(format!("refresh failed: {error}"));
-                }
+                error_message.get_or_insert_with(|| format!("refresh failed: {error}"));
             }
         }
         if let Some(message) = error_message {
@@ -102,6 +119,18 @@ impl App {
                 .min(self.tasks.len() - 1);
             self.table_state.select(Some(clamped));
         }
+        if let Overlay::Log {
+            path, lines, error, ..
+        } = &mut self.overlay
+        {
+            match read_log_tail(path) {
+                Ok(tail) => {
+                    *lines = tail;
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
+            }
+        }
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -117,6 +146,109 @@ impl App {
     fn selected_id(&self) -> Option<TaskId> {
         self.selected_task().map(|task| task.id)
     }
+
+    fn select_offset(&mut self, delta: isize) {
+        if self.tasks.is_empty() {
+            return;
+        }
+        let current = self.selected_index().unwrap_or(0) as isize;
+        let last = self.tasks.len() as isize - 1;
+        self.table_state
+            .select(Some((current + delta).clamp(0, last) as usize));
+    }
+}
+
+async fn fetch(filter: ViewFilter, need_user: bool) -> Snapshot {
+    let current_user = if need_user {
+        match client::local(&Request::UserWhoami).await {
+            Ok(Response::User(user)) => Some(user.username),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let tasks = match client::local(&Request::List {
+        state: None,
+        owner: None,
+        mine: filter.mine_only,
+        active_only: filter.active_only,
+        limit: (!filter.active_only).then_some(HISTORY_LIMIT),
+    })
+    .await
+    {
+        Ok(Response::Tasks(tasks)) => Ok(tasks),
+        Ok(_) => Err("unexpected task list response".into()),
+        Err(error) => Err(error.to_string()),
+    };
+    let nodes = match client::local(&Request::Nodes).await {
+        Ok(Response::Nodes(nodes)) => Ok(nodes),
+        Ok(_) => Err("unexpected node list response".into()),
+        Err(error) => Err(error.to_string()),
+    };
+    Snapshot {
+        filter,
+        current_user,
+        tasks,
+        nodes,
+    }
+}
+
+/// Fetch in the background so a slow or unreachable server never freezes the UI.
+/// Refreshes on a timer and immediately whenever the filter changes or `r` is pressed.
+fn spawn_fetcher(
+    mut filter_rx: tokio::sync::watch::Receiver<ViewFilter>,
+    kick: std::sync::Arc<tokio::sync::Notify>,
+    tx: tokio::sync::mpsc::Sender<Snapshot>,
+) {
+    tokio::spawn(async move {
+        let mut need_user = true;
+        loop {
+            let filter = *filter_rx.borrow_and_update();
+            let snapshot = fetch(filter, need_user).await;
+            if snapshot.current_user.is_some() {
+                need_user = false;
+            }
+            if tx.send(snapshot).await.is_err() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(REFRESH_INTERVAL) => {}
+                _ = kick.notified() => {}
+                changed = filter_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Last lines of a log file readable from this host.
+fn read_log_tail(path: &str) -> Result<Vec<String>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if path == "<hidden>" || path.is_empty() {
+        return Err("log path is not visible to you".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("{path} not found on this host (not written yet, or not on shared storage)")
+        } else {
+            format!("{path}: {error}")
+        }
+    })?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0); // partial first line
+    }
+    Ok(lines)
 }
 
 struct TerminalGuard {
@@ -159,105 +291,143 @@ pub async fn run() -> Result<()> {
         table_state: TableState::default(),
         message: "connecting".into(),
         current_user: None,
-        mine_only: false,
-        active_only: false,
+        filter: ViewFilter {
+            mine_only: false,
+            active_only: true,
+        },
         confirm_cancel: None,
-        show_detail: false,
+        overlay: Overlay::None,
+        page_size: 10,
     };
-    app.refresh().await;
+    let (filter_tx, filter_rx) = tokio::sync::watch::channel(app.filter);
+    let kick = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (snapshot_tx, mut snapshot_rx) = tokio::sync::mpsc::channel(4);
+    let (message_tx, mut message_rx) = tokio::sync::mpsc::channel::<String>(8);
+    spawn_fetcher(filter_rx, kick.clone(), snapshot_tx);
     loop {
+        while let Ok(snapshot) = snapshot_rx.try_recv() {
+            app.apply(snapshot);
+        }
+        while let Ok(message) = message_rx.try_recv() {
+            app.message = message;
+        }
         guard.terminal.draw(|frame| draw(frame, &mut app))?;
-        if event::poll(Duration::from_millis(800))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+        // Short poll keeps the UI responsive to background updates.
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if let Some(pending_id) = app.confirm_cancel {
+            app.confirm_cancel = None;
+            if matches!(
+                key.code,
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter
+            ) {
+                app.message = format!("cancelling #{pending_id}…");
+                let message_tx = message_tx.clone();
+                let kick = kick.clone();
+                tokio::spawn(async move {
+                    let message = match client::local(&Request::Cancel { id: pending_id }).await {
+                        Ok(Response::Task(task)) => {
+                            format!("cancel requested for #{} ({})", task.id, task.state)
+                        }
+                        Ok(_) => "unexpected response".into(),
+                        Err(error) => error.to_string(),
+                    };
+                    let _ = message_tx.send(message).await;
+                    kick.notify_one();
+                });
+            } else {
+                app.message = format!("cancel aborted for #{pending_id}");
+            }
+            continue;
+        }
+        match &app.overlay {
+            Overlay::None => {}
+            Overlay::Detail | Overlay::Help | Overlay::Log { .. } => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc
+                        | KeyCode::Enter
+                        | KeyCode::Char('q')
+                        | KeyCode::Char('d')
+                        | KeyCode::Char('l')
+                        | KeyCode::Char('?')
+                ) {
+                    app.overlay = Overlay::None;
                 }
-                if let Some(pending_id) = app.confirm_cancel {
-                    match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                            app.confirm_cancel = None;
-                            app.message = match client::local(&Request::Cancel { id: pending_id })
-                                .await
-                            {
-                                Ok(Response::Task(task)) => {
-                                    format!("cancel requested for #{} ({})", task.id, task.state)
-                                }
-                                Ok(_) => "unexpected response".into(),
-                                Err(error) => error.to_string(),
-                            };
-                            app.refresh().await;
-                        }
-                        _ => {
-                            app.confirm_cancel = None;
-                            app.message = format!("cancel aborted for #{pending_id}");
-                        }
-                    }
-                    continue;
-                }
-                if app.show_detail {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('d') | KeyCode::Char('q') => {
-                            app.show_detail = false;
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    KeyCode::Char('r') => app.refresh().await,
-                    KeyCode::Enter | KeyCode::Char('d') => {
-                        if app.selected_task().is_some() {
-                            app.show_detail = true;
-                        }
-                    }
-                    KeyCode::Char('a') => {
-                        app.active_only = !app.active_only;
-                        app.message = if app.active_only {
-                            "view: active tasks only".into()
-                        } else {
-                            "view: all tasks".into()
-                        };
-                        app.refresh().await;
-                    }
-                    KeyCode::Char('m') => {
-                        app.mine_only = !app.mine_only;
-                        app.message = if app.mine_only {
-                            format!(
-                                "filter: mine ({})",
-                                app.current_user.as_deref().unwrap_or("unknown")
-                            )
-                        } else {
-                            "filter: all users".into()
-                        };
-                        app.refresh().await;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !app.tasks.is_empty() {
-                            let next =
-                                (app.selected_index().unwrap_or(0) + 1).min(app.tasks.len() - 1);
-                            app.table_state.select(Some(next));
-                        }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if !app.tasks.is_empty() {
-                            let prev = app.selected_index().unwrap_or(0).saturating_sub(1);
-                            app.table_state.select(Some(prev));
-                        }
-                    }
-                    KeyCode::Char('c') => {
-                        if let Some(id) = app.selected_id() {
-                            app.confirm_cancel = Some(id);
-                            app.message = format!(
-                                "confirm cancel #{id}? press y/Enter to confirm, any other key to abort"
-                            );
-                        }
-                    }
-                    _ => {}
+                continue;
+            }
+        }
+        let page = app.page_size.max(1) as isize;
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+            KeyCode::Char('r') => {
+                app.message = "refreshing…".into();
+                kick.notify_one();
+            }
+            KeyCode::Char('?') => app.overlay = Overlay::Help,
+            KeyCode::Enter | KeyCode::Char('d') => {
+                if app.selected_task().is_some() {
+                    app.overlay = Overlay::Detail;
                 }
             }
-        } else {
-            app.refresh().await;
+            KeyCode::Char('l') => {
+                if let Some(task) = app.selected_task() {
+                    let path = task.stdout_path.clone();
+                    let (lines, error) = match read_log_tail(&path) {
+                        Ok(lines) => (lines, None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    };
+                    app.overlay = Overlay::Log {
+                        task_id: task.id,
+                        path,
+                        lines,
+                        error,
+                    };
+                }
+            }
+            KeyCode::Char('a') => {
+                app.filter.active_only = !app.filter.active_only;
+                app.message = if app.filter.active_only {
+                    "view: active tasks only".into()
+                } else {
+                    format!("view: all tasks (latest {HISTORY_LIMIT})")
+                };
+                let _ = filter_tx.send(app.filter);
+            }
+            KeyCode::Char('m') => {
+                app.filter.mine_only = !app.filter.mine_only;
+                app.message = if app.filter.mine_only {
+                    format!(
+                        "filter: mine ({})",
+                        app.current_user.as_deref().unwrap_or("unknown")
+                    )
+                } else {
+                    "filter: all users".into()
+                };
+                let _ = filter_tx.send(app.filter);
+            }
+            KeyCode::Down | KeyCode::Char('j') => app.select_offset(1),
+            KeyCode::Up | KeyCode::Char('k') => app.select_offset(-1),
+            KeyCode::PageDown => app.select_offset(page),
+            KeyCode::PageUp => app.select_offset(-page),
+            KeyCode::Home | KeyCode::Char('g') => app.select_offset(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => app.select_offset(isize::MAX / 2),
+            KeyCode::Char('c') => {
+                if let Some(id) = app.selected_id() {
+                    app.confirm_cancel = Some(id);
+                    app.message = format!(
+                        "confirm cancel #{id}? press y/Enter to confirm, any other key to abort"
+                    );
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -276,8 +446,16 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &mut App) {
     draw_nodes(frame, app, chunks[1]);
     draw_tasks(frame, app, chunks[2]);
     draw_footer(frame, app, chunks[3]);
-    if app.show_detail {
-        draw_detail_modal(frame, app);
+    match &app.overlay {
+        Overlay::None => {}
+        Overlay::Detail => draw_detail_modal(frame, app),
+        Overlay::Help => draw_help_modal(frame),
+        Overlay::Log {
+            task_id,
+            path,
+            lines,
+            error,
+        } => draw_log_modal(frame, *task_id, path, lines, error.as_deref()),
     }
 }
 
@@ -464,6 +642,8 @@ fn draw_node_card(frame: &mut ratatui::Frame<'_>, node: &NodeInfo, area: Rect) {
 }
 
 fn draw_tasks(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
+    // Rows visible below the border and header line; used for PgUp/PgDn.
+    app.page_size = area.height.saturating_sub(2) as usize;
     let rows = app.tasks.iter().map(|task| {
         Row::new(vec![
             Cell::from(task.id.to_string()).style(Style::default().fg(MUTED)),
@@ -480,8 +660,12 @@ fn draw_tasks(frame: &mut ratatui::Frame<'_>, app: &mut App, area: Rect) {
             Cell::from(task.spec.name.clone()),
         ])
     });
-    let scope = if app.active_only { "ACTIVE" } else { "ALL" };
-    let queue_title = if app.mine_only {
+    let scope = if app.filter.active_only {
+        "ACTIVE"
+    } else {
+        "RECENT"
+    };
+    let queue_title = if app.filter.mine_only {
         format!(
             " QUEUE ({scope} · MINE: {}) ",
             app.current_user.as_deref().unwrap_or("--")
@@ -554,44 +738,25 @@ fn draw_footer(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     };
     let lines = vec![
         Line::from(detail),
-        Line::from(vec![
-            Span::styled(
-                " ↑↓/jk ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("select", Style::default().fg(MUTED)),
-            Span::styled(
-                "  Enter ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("detail", Style::default().fg(MUTED)),
-            Span::styled(
-                "  c ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("cancel", Style::default().fg(MUTED)),
-            Span::styled(
-                "  a ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("active/all", Style::default().fg(MUTED)),
-            Span::styled(
-                "  m ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("mine/all", Style::default().fg(MUTED)),
-            Span::styled(
-                "  r ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("refresh", Style::default().fg(MUTED)),
-            Span::styled(
-                "  q ",
-                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("quit", Style::default().fg(MUTED)),
-            Span::styled(format!("    {}", app.message), Style::default().fg(MUTED)),
-        ]),
+        Line::from(
+            [
+                key_hint(" ↑↓/jk ", "select"),
+                key_hint("  Enter ", "detail"),
+                key_hint("  l ", "log"),
+                key_hint("  c ", "cancel"),
+                key_hint("  a ", "active/recent"),
+                key_hint("  m ", "mine/all"),
+                key_hint("  ? ", "help"),
+                key_hint("  q ", "quit"),
+            ]
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(Span::styled(
+                format!("    {}", app.message),
+                Style::default().fg(MUTED),
+            )))
+            .collect::<Vec<_>>(),
+        ),
     ];
     frame.render_widget(
         Paragraph::new(lines).block(
@@ -675,6 +840,116 @@ fn draw_detail_modal(frame: &mut ratatui::Frame<'_>, app: &App) {
     );
 }
 
+fn key_hint(key: &'static str, label: &'static str) -> [Span<'static>; 2] {
+    [
+        Span::styled(
+            key,
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(label, Style::default().fg(MUTED)),
+    ]
+}
+
+fn centered(area: Rect, max_w: u16, max_h: u16) -> Rect {
+    let width = area.width.saturating_sub(4).min(max_w);
+    let height = area.height.saturating_sub(2).min(max_h);
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+fn draw_help_modal(frame: &mut ratatui::Frame<'_>) {
+    let popup = centered(frame.area(), 60, 20);
+    let rows = [
+        ("↑ ↓ / j k", "move selection"),
+        ("PgUp PgDn", "move one page"),
+        ("Home End / g G", "first / last task"),
+        ("Enter / d", "task details"),
+        ("l", "follow the task's stdout log (this host)"),
+        ("c", "cancel the selected task (asks to confirm)"),
+        ("a", "toggle active tasks / recent history"),
+        ("m", "toggle my tasks / all users"),
+        ("r", "refresh now"),
+        ("?", "this help"),
+        ("q / Esc", "quit (or close a popup)"),
+    ];
+    let mut lines: Vec<Line> = rows
+        .iter()
+        .map(|(key, what)| {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {key:<16}"),
+                    Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(*what),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            " Refreshes every {:.1}s in the background.",
+            REFRESH_INTERVAL.as_secs_f32()
+        ),
+        Style::default().fg(MUTED),
+    )));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(CYAN))
+                .title(Span::styled(
+                    " KEYS ",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+        ),
+        popup,
+    );
+}
+
+fn draw_log_modal(
+    frame: &mut ratatui::Frame<'_>,
+    task_id: TaskId,
+    path: &str,
+    lines: &[String],
+    error: Option<&str>,
+) {
+    let area = frame.area();
+    let popup = centered(area, area.width, area.height);
+    let visible = popup.height.saturating_sub(2) as usize;
+    let body: Vec<Line> = match error {
+        Some(error) => vec![Line::from(Span::styled(
+            error.to_owned(),
+            Style::default().fg(RED),
+        ))],
+        None if lines.is_empty() => vec![Line::from(Span::styled(
+            "(empty)",
+            Style::default().fg(MUTED),
+        ))],
+        None => lines[lines.len().saturating_sub(visible)..]
+            .iter()
+            .map(|line| Line::from(line.as_str()))
+            .collect(),
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(body).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(CYAN))
+                .title(Span::styled(
+                    format!(" LOG #{task_id} · {path} · following (Esc to close) "),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                )),
+        ),
+        popup,
+    );
+}
+
 fn state_rank(state: &TaskState) -> u8 {
     match state {
         TaskState::Unknown => 0,
@@ -721,5 +996,32 @@ fn ratio(used: u64, total: u64) -> f64 {
         0.0
     } else {
         (used as f64 / total as f64).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_tail_reports_missing_and_hidden_paths_and_drops_partial_line() {
+        assert!(
+            read_log_tail("<hidden>")
+                .unwrap_err()
+                .contains("not visible")
+        );
+        assert!(
+            read_log_tail("/nonexistent/tri-test.out")
+                .unwrap_err()
+                .contains("not found on this host")
+        );
+        let path = std::env::temp_dir().join(format!("tri-tui-tail-{}.out", std::process::id()));
+        let mut content = String::from("first-partial-line-");
+        content.push_str(&"x".repeat(LOG_TAIL_BYTES as usize));
+        content.push_str("\nlast line\n");
+        std::fs::write(&path, &content).unwrap();
+        let lines = read_log_tail(path.to_str().unwrap()).unwrap();
+        assert_eq!(lines, vec!["last line".to_owned()]);
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -95,6 +95,35 @@ impl ApiError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message, true)
     }
+
+    pub fn request_id_reused(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RequestIdReused, message, false)
+    }
+
+    pub fn external_id_conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ExternalIdConflict, message, false)
+    }
+}
+
+/// Return early with a typed [`ApiError`] (wrapped in `anyhow::Error`) built by the named
+/// constructor, e.g. `api_bail!(not_found, "task {id} does not exist")`.
+#[macro_export]
+macro_rules! api_bail {
+    ($kind:ident, $($arg:tt)+) => {
+        return ::core::result::Result::Err(::anyhow::Error::new(
+            $crate::protocol::ApiError::$kind(::std::format!($($arg)+)),
+        ))
+    };
+}
+
+/// Like `anyhow::ensure!`, but fails with a typed [`ApiError`].
+#[macro_export]
+macro_rules! api_ensure {
+    ($cond:expr, $kind:ident, $($arg:tt)+) => {
+        if !($cond) {
+            $crate::api_bail!($kind, $($arg)+);
+        }
+    };
 }
 
 impl std::fmt::Display for ApiError {

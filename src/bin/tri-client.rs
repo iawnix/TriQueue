@@ -583,6 +583,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let node_name = args.name.context("node name is required")?;
+    check_transport_security(execution_mode().is_system_manager()).await?;
     let registration = NodeRegistration {
         name: node_name.clone(),
         address: args.address.clone(),
@@ -602,7 +603,9 @@ async fn main() -> Result<()> {
         {
             Ok(Response::Ok) => break,
             Ok(other) => tracing::warn!(?other, "unexpected registration response"),
-            Err(error) => tracing::warn!(%error, "tri-server unavailable; retrying registration"),
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "registration failed; retrying")
+            }
         }
         sleep(Duration::from_secs(2)).await;
     }
@@ -611,7 +614,7 @@ async fn main() -> Result<()> {
     let mut running: HashMap<TaskId, LocalTask> = HashMap::new();
     if let Err(error) = reconcile_units(&node_name, &args.scratch, &mut running, &heartbeats).await
     {
-        tracing::warn!(%error, "initial task reconciliation failed");
+        tracing::warn!(error = %format_args!("{error:#}"), "initial task reconciliation failed");
     }
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut next_registration = Instant::now() + Duration::from_secs(10);
@@ -626,7 +629,7 @@ async fn main() -> Result<()> {
                         Err(error) => {
                             tracing::warn!(
                                 task = local.task_id,
-                                %error,
+                                error = %format_args!("{error:#}"),
                                 "task stop not confirmed; retaining allocation"
                             );
                         }
@@ -641,7 +644,7 @@ async fn main() -> Result<()> {
                             })
                         }
                         Err(error) => {
-                            tracing::warn!(%error, unit = %local.unit, "unsafe task stop not confirmed; retrying")
+                            tracing::warn!(error = %format_args!("{error:#}"), unit = %local.unit, "unsafe task stop not confirmed; retrying")
                         }
                     }
                 } else {
@@ -654,7 +657,7 @@ async fn main() -> Result<()> {
                                 Err(error) => {
                                     tracing::warn!(
                                         task = local.task_id,
-                                        %error,
+                                        error = %format_args!("{error:#}"),
                                         "task stop not confirmed; retaining allocation"
                                     );
                                     local.pending_stop = Some(completion);
@@ -670,7 +673,7 @@ async fn main() -> Result<()> {
                                     VerifyOutcome::Retry(error) => {
                                         tracing::warn!(
                                             task = local.task_id,
-                                            %error,
+                                            error = %format_args!("{error:#}"),
                                             "adopted task verification failed transiently; retrying"
                                         );
                                     }
@@ -685,7 +688,7 @@ async fn main() -> Result<()> {
                         }
                         Ok(PollOutcome::Transitioning) => {}
                         Err(error) => {
-                            tracing::warn!(task = local.task_id, %error, "task inspection failed; retaining allocation and retrying")
+                            tracing::warn!(task = local.task_id, error = %format_args!("{error:#}"), "task inspection failed; retaining allocation and retrying")
                         }
                     }
                 }
@@ -724,7 +727,7 @@ async fn main() -> Result<()> {
                 if let Err(error) =
                     remove_scratch_as(&local.scratch, local.run_user.as_deref()).await
                 {
-                    tracing::warn!(task = id, %error, "failed to remove task scratch directory");
+                    tracing::warn!(task = id, error = %format_args!("{error:#}"), "failed to remove task scratch directory");
                 }
                 cleanup_task_unit(&local.unit).await;
             }
@@ -742,7 +745,7 @@ async fn main() -> Result<()> {
                     if let Err(error) =
                         reconcile_units(&node_name, &args.scratch, &mut running, &heartbeats).await
                     {
-                        tracing::warn!(%error, "task reconciliation failed");
+                        tracing::warn!(error = %format_args!("{error:#}"), "task reconciliation failed");
                     }
                 }
                 Ok(other) => {
@@ -750,7 +753,7 @@ async fn main() -> Result<()> {
                     next_registration = Instant::now() + Duration::from_secs(2);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "tri-server unavailable; retrying registration");
+                    tracing::warn!(error = %format_args!("{error:#}"), "registration failed; retrying");
                     next_registration = Instant::now() + Duration::from_secs(2);
                 }
             }
@@ -774,7 +777,7 @@ async fn main() -> Result<()> {
                         });
                     }
                     Err(error) => {
-                        tracing::warn!(task = id, %error, "cancel not confirmed; retrying")
+                        tracing::warn!(task = id, error = %format_args!("{error:#}"), "cancel not confirmed; retrying")
                     }
                 }
             }
@@ -845,6 +848,38 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Refuse to let a root-owned client accept work over an unauthenticated channel: anyone
+/// able to impersonate the server could otherwise run commands as any allowed account.
+async fn check_transport_security(system_manager: bool) -> Result<()> {
+    let addr = tri::tcp_addr();
+    if tri::tls::client_tls(&addr)?.is_some() {
+        return Ok(());
+    }
+    let loopback = match tokio::net::lookup_host(&addr).await {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
+        }
+        Err(_) => false,
+    };
+    if loopback {
+        return Ok(());
+    }
+    let insecure_ok = std::env::var("TRI_ALLOW_INSECURE_TRANSPORT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if system_manager && !insecure_ok {
+        anyhow::bail!(
+            "refusing to run a root-owned compute client against {addr} without TLS: a forged server could run commands as any allowed user. Set TRI_TLS_SERVER_FINGERPRINT (printed by tri-server) or TRI_TLS_CA, or set TRI_ALLOW_INSECURE_TRANSPORT=1 if the link is already protected (e.g. WireGuard)"
+        );
+    }
+    tracing::warn!(
+        %addr,
+        "server connection is not encrypted or authenticated; set TRI_TLS_SERVER_FINGERPRINT or TRI_TLS_CA"
+    );
+    Ok(())
+}
+
 fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
     let mut capabilities = execution_mode().capabilities();
     let is_system = execution_mode().is_system_manager();
@@ -891,7 +926,9 @@ fn node_capabilities(gpu_devices: &[String]) -> Vec<String> {
     {
         match check_resource_enforcement(gpu_devices) {
             Ok(()) => capabilities.push("resource_enforcement".to_owned()),
-            Err(error) => tracing::warn!(%error, "resource enforcement probe failed"),
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), "resource enforcement probe failed")
+            }
         }
     }
     for device in gpu_devices {
@@ -1211,7 +1248,7 @@ async fn reconcile_units(
     for unit in stop {
         tracing::warn!(%unit, "reconciliation stopping obsolete or unrecognized task unit");
         if let Err(error) = stop_task_unit(&unit).await {
-            tracing::warn!(%error, %unit, "failed to stop orphan task unit");
+            tracing::warn!(error = %format_args!("{error:#}"), %unit, "failed to stop orphan task unit");
         }
     }
     for task in adopt {

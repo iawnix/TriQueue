@@ -1,6 +1,6 @@
 use crate::model::{Notification, Task};
 use crate::store::Store;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -123,17 +123,24 @@ pub fn allowed_domains_from_env() -> Vec<String> {
 
 pub fn validate_email(raw: &str, allowed_domains: &[String]) -> Result<String> {
     let trimmed = raw.trim();
-    ensure!(!trimmed.is_empty(), "email must not be empty");
-    ensure!(
+    crate::api_ensure!(
+        !trimmed.is_empty(),
+        invalid_request,
+        "email must not be empty"
+    );
+    crate::api_ensure!(
         !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f),
+        invalid_request,
         "email contains invalid control characters"
     );
-    let address =
-        Address::from_str(trimmed).with_context(|| format!("invalid email {trimmed:?}"))?;
+    let address = Address::from_str(trimmed).map_err(|error| {
+        crate::protocol::ApiError::invalid_request(format!("invalid email {trimmed:?}: {error}"))
+    })?;
     if !allowed_domains.is_empty() {
         let domain = address.domain().to_ascii_lowercase();
-        ensure!(
+        crate::api_ensure!(
             allowed_domains.iter().any(|allowed| allowed == &domain),
+            invalid_request,
             "email domain {domain:?} is not in TRI_MAIL_ALLOWED_DOMAINS"
         );
     }

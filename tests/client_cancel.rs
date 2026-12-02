@@ -200,7 +200,7 @@ esac
                         break;
                     }
                     let response = server
-                        .handle_as(&tri::server::Caller::Node, request)
+                        .handle_as(&tri::server::Caller::Node(None), request)
                         .unwrap();
                     if writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).is_err() {
                         break;

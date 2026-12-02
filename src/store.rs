@@ -127,6 +127,7 @@ impl Store {
             [],
         )?;
         install_history(&conn)?;
+        migrate(&conn)?;
         let data_dir = if data_dir.is_relative() {
             std::env::current_dir()
                 .map(|cwd| cwd.join(data_dir))
@@ -159,20 +160,30 @@ impl Store {
         request_id: Option<&str>,
         mut spec: TaskSpec,
     ) -> Result<(Task, bool)> {
-        anyhow::ensure!(!spec.command.is_empty(), "command must not be empty");
-        anyhow::ensure!(
+        crate::api_ensure!(
+            !spec.command.is_empty(),
+            invalid_request,
+            "command must not be empty"
+        );
+        crate::api_ensure!(
             spec.requested_cpu > 0,
+            invalid_request,
             "requested_cpu must be greater than zero"
         );
         if spec.requested_mem_bytes == 0 {
             spec.requested_mem_bytes = crate::resources::DEFAULT_MEMORY_BYTES;
         }
-        anyhow::ensure!(
+        crate::api_ensure!(
             spec.max_attempts > 0,
+            invalid_request,
             "max_attempts must be greater than zero"
         );
         if let Some(cwd) = &spec.cwd {
-            anyhow::ensure!(Path::new(cwd).is_absolute(), "cwd must be an absolute path");
+            crate::api_ensure!(
+                Path::new(cwd).is_absolute(),
+                invalid_request,
+                "cwd must be an absolute path"
+            );
         }
         if let Some(owner) = owner {
             validate_username(owner)?;
@@ -181,22 +192,30 @@ impl Store {
             spec.mail_events = Some(normalize_mail_events(events)?);
         }
         if let Some(request_id) = request_id {
-            anyhow::ensure!(
+            crate::api_ensure!(
                 !request_id.trim().is_empty(),
+                invalid_request,
                 "request_id must not be empty"
             );
         }
         if let Some(external_id) = &spec.external_id {
-            anyhow::ensure!(
+            crate::api_ensure!(
                 !external_id.trim().is_empty(),
+                invalid_request,
                 "external_id must not be empty"
             );
         }
         if let Some(timeout) = spec.timeout_seconds {
-            anyhow::ensure!(timeout > 0, "timeout_seconds must be greater than zero");
+            crate::api_ensure!(
+                timeout > 0,
+                invalid_request,
+                "timeout_seconds must be greater than zero"
+            );
         }
         let created_at = now_string();
         let fingerprint = serde_json::to_string(&spec)?;
+        // Receipts keep only a digest so environment values are not stored twice.
+        let receipt_digest = receipt_digest(&fingerprint);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
 
@@ -209,8 +228,9 @@ impl Store {
                 )
                 .optional()?
         {
-            anyhow::ensure!(
-                stored_fingerprint == fingerprint,
+            crate::api_ensure!(
+                stored_fingerprint == receipt_digest,
+                request_id_reused,
                 "request_id_reused: request_id belongs to a different submission"
             );
             let task = tx
@@ -221,8 +241,9 @@ impl Store {
                 )
                 .optional()?
                 .context("submission receipt points to a missing task")?;
-            anyhow::ensure!(
+            crate::api_ensure!(
                 task.owner.as_deref() == owner,
+                request_id_reused,
                 "request_id_reused: request_id belongs to a different user"
             );
             tx.commit()?;
@@ -244,15 +265,16 @@ impl Store {
                 )
                 .optional()?
         {
-            anyhow::ensure!(
+            crate::api_ensure!(
                 stored_fingerprint == fingerprint && stored_owner.as_deref() == owner,
+                external_id_conflict,
                 "external_id_conflict: external_id belongs to a different submission"
             );
             if let Some(request_id) = request_id {
                 tx.execute(
                     "INSERT INTO submission_receipts (request_id, fingerprint, task_id)
                          VALUES (?1, ?2, ?3)",
-                    params![request_id, fingerprint, task_id],
+                    params![request_id, receipt_digest, task_id],
                 )?;
             }
             let task = tx.query_row(
@@ -272,8 +294,9 @@ impl Store {
                     |row| row.get(0),
                 )
                 .optional()?;
-            anyhow::ensure!(
+            crate::api_ensure!(
                 exists.is_some(),
+                not_found,
                 "dependency task {dependency} does not exist"
             );
         }
@@ -310,7 +333,7 @@ impl Store {
             tx.execute(
                 "INSERT INTO submission_receipts (request_id, fingerprint, task_id)
                  VALUES (?1, ?2, ?3)",
-                params![request_id, fingerprint, id],
+                params![request_id, receipt_digest, id],
             )?;
         }
         tx.commit()?;
@@ -673,19 +696,27 @@ impl Store {
         reason: &str,
         retry: bool,
     ) -> Result<Task> {
-        anyhow::ensure!(!reason.trim().is_empty(), "reason must not be empty");
+        crate::api_ensure!(
+            !reason.trim().is_empty(),
+            invalid_request,
+            "reason must not be empty"
+        );
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let task = tx
             .query_row("SELECT * FROM tasks WHERE id=?1", [id], row_to_task)
             .optional()?
-            .context("task does not exist")?;
-        anyhow::ensure!(
+            .ok_or_else(|| {
+                crate::protocol::ApiError::not_found(format!("task {id} does not exist"))
+            })?;
+        crate::api_ensure!(
             task.attempt == attempt && task.recovery_pending && task.reserves_resources(),
+            conflict,
             "task is not an unresolved execution of attempt {attempt}"
         );
-        anyhow::ensure!(
+        crate::api_ensure!(
             !retry || (task.state != TaskState::Cancel && attempt < task.spec.max_attempts),
+            conflict,
             "retry requires an uncancelled attempt below max_attempts"
         );
         tx.execute(
@@ -716,7 +747,7 @@ impl Store {
             [id],
             |r| r.get(0),
         )?;
-        anyhow::ensure!(exists, "task {id} does not exist");
+        crate::api_ensure!(exists, not_found, "task {id} does not exist");
         let mut stmt =
             conn.prepare("SELECT snapshot FROM task_attempts WHERE task_id=?1 ORDER BY attempt")?;
         let snapshots = stmt
@@ -742,6 +773,29 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TaskHistory { attempts, events })
+    }
+
+    /// Remember a node registration so `tri node` and scheduling state survive restarts.
+    pub fn save_node(&self, node: &crate::model::NodeInfo) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO nodes (name, info_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET info_json=excluded.info_json, updated_at=excluded.updated_at",
+            params![node.name, serde_json::to_string(node)?, now_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_nodes(&self) -> Result<Vec<crate::model::NodeInfo>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT info_json FROM nodes ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|json| serde_json::from_str(&json).ok())
+            .collect())
     }
 
     pub fn has_users(&self) -> Result<bool> {
@@ -809,7 +863,7 @@ impl Store {
             params![username],
             |row| row.get(0),
         )?;
-        anyhow::ensure!(!exists, "user {username:?} already exists");
+        crate::api_ensure!(!exists, conflict, "user {username:?} already exists");
         conn.execute(
             "INSERT INTO users (username, role, email, default_mail_events, enabled, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
@@ -834,15 +888,18 @@ impl Store {
                 row_to_user,
             )
             .optional()?
-            .with_context(|| format!("user {username:?} does not exist"))?;
+            .ok_or_else(|| {
+                crate::protocol::ApiError::not_found(format!("user {username:?} does not exist"))
+            })?;
         if existing.role == UserRole::Admin && existing.enabled && role != UserRole::Admin {
             let other_admins: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1 AND username != ?1",
                 params![username],
                 |row| row.get(0),
             )?;
-            anyhow::ensure!(
+            crate::api_ensure!(
                 other_admins > 0,
+                conflict,
                 "cannot demote the last enabled administrator"
             );
         }
@@ -871,15 +928,18 @@ impl Store {
                 row_to_user,
             )
             .optional()?
-            .with_context(|| format!("user {username:?} does not exist"))?;
+            .ok_or_else(|| {
+                crate::protocol::ApiError::not_found(format!("user {username:?} does not exist"))
+            })?;
         if existing.role == UserRole::Admin && existing.enabled && !enabled {
             let other_admins: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM users WHERE role='admin' AND enabled=1 AND username != ?1",
                 params![username],
                 |row| row.get(0),
             )?;
-            anyhow::ensure!(
+            crate::api_ensure!(
                 other_admins > 0,
+                conflict,
                 "cannot disable the last enabled administrator"
             );
         }
@@ -903,7 +963,7 @@ impl Store {
             "UPDATE users SET email=?1, updated_at=?2 WHERE username=?3",
             params![email, now_string(), username],
         )?;
-        anyhow::ensure!(changed > 0, "user {username:?} does not exist");
+        crate::api_ensure!(changed > 0, not_found, "user {username:?} does not exist");
         Ok(conn.query_row(
             "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
              FROM users WHERE username=?1",
@@ -923,7 +983,7 @@ impl Store {
             "UPDATE users SET default_mail_events=?1, updated_at=?2 WHERE username=?3",
             params![normalized, now_string(), username],
         )?;
-        anyhow::ensure!(changed > 0, "user {username:?} does not exist");
+        crate::api_ensure!(changed > 0, not_found, "user {username:?} does not exist");
         Ok(conn.query_row(
             "SELECT username, role, email, default_mail_events, enabled, created_at, updated_at
              FROM users WHERE username=?1",
@@ -953,7 +1013,9 @@ impl Store {
                 row_to_user,
             )
             .optional()?
-            .with_context(|| format!("user {username:?} does not exist"))?;
+            .ok_or_else(|| {
+                crate::protocol::ApiError::not_found(format!("user {username:?} does not exist"))
+            })?;
         let new_email = if clear_email {
             None
         } else if let Some(email) = email {
@@ -1083,6 +1145,68 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// Current on-disk schema version (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 2;
+
+fn receipt_digest(spec_json: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, spec_json.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Versioned migrations. Version 0 databases were upgraded by the idempotent column
+/// probes in [`Store::open`]; later steps run once and are recorded in `user_version`.
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    anyhow::ensure!(
+        version <= SCHEMA_VERSION,
+        "database schema version {version} is newer than this tri-server supports ({SCHEMA_VERSION}); upgrade tri-server"
+    );
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<()> {
+        if version < 1 {
+            // v1: baseline (column probes above).
+        }
+        if version < 2 {
+            // v2: hash submission receipt fingerprints; persist node registrations.
+            let rows: Vec<(String, String)> = {
+                let mut stmt =
+                    conn.prepare("SELECT request_id, fingerprint FROM submission_receipts")?;
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (request_id, fingerprint) in rows {
+                conn.execute(
+                    "UPDATE submission_receipts SET fingerprint=?1 WHERE request_id=?2",
+                    params![receipt_digest(&fingerprint), request_id],
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS nodes (
+                   name TEXT PRIMARY KEY,
+                   info_json TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );",
+            )?;
+        }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(error.context("migrating database schema"));
+        }
+    }
+    Ok(())
 }
 
 /// Triggers keep audit writes in the same SQLite transaction as state changes,
@@ -2001,6 +2125,80 @@ mod tests {
             mail_events: None,
         };
         assert!(store.submit(relative_cwd).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_receipts_are_rehashed_and_still_deduplicate() {
+        let root = std::env::temp_dir().join(format!("tri-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let db = root.join("tri.db");
+        let spec = TaskSpec {
+            name: "legacy".into(),
+            command: vec!["true".into()],
+            external_id: None,
+            timeout_seconds: None,
+            requested_cpu: 1,
+            requested_mem_bytes: 0,
+            requested_gpus: 0,
+            scratch_cwd: false,
+            requested_node: None,
+            cwd: None,
+            env: vec![("SECRET".into(), "value".into())],
+            output_path: None,
+            error_path: None,
+            depends_on: Vec::new(),
+            max_attempts: 1,
+            mail_events: None,
+        };
+        let (first, _) = {
+            let store = Store::open(&db, &root.join("data")).unwrap();
+            store
+                .submit_with_receipt_for_owner(None, Some("req-1"), spec.clone())
+                .unwrap()
+        };
+        // Simulate a version-0 database whose receipt stores the raw spec JSON.
+        {
+            let conn = Connection::open(&db).unwrap();
+            let spec_json: String = conn
+                .query_row(
+                    "SELECT spec_json FROM tasks WHERE id=?1",
+                    params![first.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "UPDATE submission_receipts SET fingerprint=?1",
+                params![spec_json],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TABLE nodes; PRAGMA user_version=0;")
+                .unwrap();
+        }
+        let store = Store::open(&db, &root.join("data")).unwrap();
+        let (again, created) = store
+            .submit_with_receipt_for_owner(None, Some("req-1"), spec)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again.id, first.id);
+        let conn = store.conn.lock().unwrap();
+        let fingerprint: String = conn
+            .query_row("SELECT fingerprint FROM submission_receipts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!fingerprint.contains("SECRET"));
+        assert_eq!(fingerprint.len(), 64);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        drop(store);
+        let err = Store::open(&db, &root.join("data")).err().unwrap();
+        assert!(err.to_string().contains("newer than this tri-server"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

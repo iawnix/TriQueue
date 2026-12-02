@@ -550,7 +550,13 @@ fn drain_log(path: &str, offset: &mut u64, ignore_missing: bool) -> Result<()> {
             Ok(())
         }
         Err(error) if ignore_missing && error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(_) if path == "<hidden>" => {
+            bail!("the log path of another user's task is not visible to you")
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => bail!(
+            "{path} does not exist on this host; the task may not have written output yet, or its log is on a node's local disk rather than storage shared with this host"
+        ),
+        Err(error) => Err(anyhow::Error::new(error).context(format!("reading {path}"))),
     }
 }
 
