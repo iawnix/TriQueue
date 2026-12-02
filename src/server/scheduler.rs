@@ -164,10 +164,11 @@ impl OwnerUsage {
             .unwrap_or_default()
     }
 
-    /// Sort key: owners currently holding fewer GPUs, then fewer CPUs, go first.
-    pub(super) fn rank(&self, owner: Option<&str>) -> (u32, u32) {
+    /// Sort key: on GPU nodes owners holding fewer GPUs then fewer CPUs go first;
+    /// on CPU-only nodes owners holding fewer CPUs go first.
+    pub(super) fn rank_for_node(&self, owner: Option<&str>, gpu_node: bool) -> (u32, u32) {
         let (cpus, gpus) = self.get(owner);
-        (gpus, cpus)
+        if gpu_node { (gpus, cpus) } else { (cpus, gpus) }
     }
 
     pub(super) fn within_caps(&self, policy: &SchedulerPolicy, task: &Task) -> bool {
@@ -186,4 +187,43 @@ pub(super) fn fits_node_total(node: &NodeInfo, task: &Task) -> bool {
     task.spec.requested_cpu <= node.cpu_total
         && task.spec.requested_mem_bytes <= node.memory_bytes
         && task.spec.requested_gpus <= node.gpu_total
+}
+
+/// Deterministically select a single online, non-quarantined target node to drain for
+/// a starving task so one waiting task does not stall backfilling across the whole cluster.
+pub(super) fn reservation_target_node<'a>(
+    task: &Task,
+    online_nodes: &'a [NodeInfo],
+    active_tasks: &[Task],
+) -> Option<&'a str> {
+    let mut best: Option<((u8, u32, &str), &'a str)> = None;
+    for candidate in online_nodes {
+        if let Some(requested) = task.spec.requested_node.as_deref()
+            && requested != candidate.name
+        {
+            continue;
+        }
+        if !node_supports_owner(candidate, task.owner.as_deref()) {
+            continue;
+        }
+        if !fits_node_total(candidate, task) {
+            continue;
+        }
+        if active_tasks
+            .iter()
+            .any(|t| t.node.as_deref() == Some(candidate.name.as_str()) && t.recovery_pending)
+        {
+            continue;
+        }
+        let alloc = NodeAllocation::from_tasks(active_tasks, &candidate.name);
+        let free_cpus = candidate.cpu_total.saturating_sub(alloc.cpus.len() as u32);
+        let cpu_deficit = task.spec.requested_cpu.saturating_sub(free_cpus);
+        // Prefer CPU-only nodes for CPU-only jobs so they don't drain GPU nodes unnecessarily.
+        let gpu_penalty = u8::from(task.spec.requested_gpus == 0 && candidate.gpu_total > 0);
+        let key = (gpu_penalty, cpu_deficit, candidate.name.as_str());
+        if best.is_none_or(|(best_key, _)| key < best_key) {
+            best = Some((key, candidate.name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name)
 }

@@ -18,9 +18,22 @@ shift
 command -v openssl >/dev/null || { echo 'openssl is required' >&2; exit 1; }
 
 san=''
-for name in "$@"; do
-  if [[ "$name" =~ ^[0-9.]+$ || "$name" == *:* ]]; then
+for raw_name in "$@"; do
+  name=${raw_name#[}
+  name=${name%]}
+  if [[ -z "$name" || "$name" =~ [,[:space:]] ]]; then
+    echo "Invalid SAN entry: $raw_name" >&2
+    exit 1
+  fi
+  if [[ "$name" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
     san+="IP:$name,"
+  elif [[ "$name" == *:* ]]; then
+    if [[ "$name" =~ ^[0-9a-fA-F:]+$ ]]; then
+      san+="IP:$name,"
+    else
+      echo "Invalid SAN entry (omit :port): $raw_name" >&2
+      exit 1
+    fi
   else
     san+="DNS:$name,"
   fi
@@ -33,11 +46,23 @@ mkdir -p -- "$out_dir"
   echo "$out_dir/server.key already exists; remove it first to rotate the certificate" >&2
   exit 1
 }
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+err_file=$(mktemp)
+cleanup() {
+  rm -f -- "$err_file"
+}
+trap cleanup EXIT
+if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 3650 -subj '/CN=tri-server' -addext "subjectAltName=$san" \
-  -keyout "$out_dir/server.key" -out "$out_dir/server.crt" 2>/dev/null
+  -keyout "$out_dir/server.key" -out "$out_dir/server.crt" 2>"$err_file"; then
+  rm -f -- "$out_dir/server.key" "$out_dir/server.crt"
+  cat "$err_file" >&2
+  exit 1
+fi
 chmod 600 "$out_dir/server.key"
 chmod 644 "$out_dir/server.crt"
+if command -v selinuxenabled >/dev/null && selinuxenabled; then
+  restorecon -RF -- "$out_dir" 2>/dev/null || true
+fi
 
 fingerprint=$(openssl x509 -in "$out_dir/server.crt" -noout -fingerprint -sha256 \
   | sed 's/^.*=//' | tr 'A-F' 'a-f')

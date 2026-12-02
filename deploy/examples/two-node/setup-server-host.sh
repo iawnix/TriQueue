@@ -27,7 +27,7 @@ account=$(id -un)
 config_dir="$HOME/.config/tri"
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 
-sudo install -d -o "$account" -g "$(id -gn)" "$DATA_DIR/tri"
+sudo install -d -o "$account" -g "$(id -gn)" "$SOFT_DIR" "$DATA_DIR/tri"
 
 # Both hosts reach the shared data through the same path: ~/DATA -> $DATA_DIR.
 if [[ -L "$HOME/DATA" ]]; then
@@ -52,7 +52,7 @@ for export_line in \
 done
 sudo exportfs -ra
 
-if command -v firewall-cmd >/dev/null; then
+if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state >/dev/null 2>&1; then
   for port in 2049 "$PORT"; do
     sudo firewall-cmd --permanent \
       --add-rich-rule="rule family=\"ipv4\" source address=\"$PEER_IP\" port port=\"$port\" protocol=\"tcp\" accept"
@@ -76,11 +76,11 @@ tokens_file="$config_dir/node-tokens"
 touch "$tokens_file"
 chmod 600 "$tokens_file"
 for name in "$NODE_NAME" "$PEER_NAME"; do
-  if ! grep -q "^$name " "$tokens_file"; then
+  if ! awk -v n="$name" '$1 == n { found = 1; exit } END { exit !found }' "$tokens_file"; then
     printf '%s %s\n' "$name" "$(openssl rand -hex 32)" >>"$tokens_file"
   fi
 done
-node_token=$(sed -n "s/^$NODE_NAME //p" "$tokens_file")
+node_token=$(awk -v n="$NODE_NAME" '$1 == n { print $2; exit }' "$tokens_file")
 
 cat >"$config_dir/server.env" <<EOF
 TRI_DATA_DIR=$HOME/DATA/tri
@@ -100,9 +100,11 @@ TRI_NODE_ADDRESS=$SERVER_IP
 TRI_NODE_CPUS=$NODE_CPUS
 TRI_NODE_MEMORY=$NODE_MEMORY
 TRI_NODE_GPUS=$NODE_GPUS
-TRI_NODE_GPU_DEVICES=$NODE_GPU_DEVICES
 TRI_NODE_SCRATCH=$SCRATCH
 EOF
+if [[ -n "$NODE_GPU_DEVICES" ]]; then
+  printf 'TRI_NODE_GPU_DEVICES=%s\n' "$NODE_GPU_DEVICES" >>"$config_dir/client-$NODE_NAME.env"
+fi
 
 mkdir -p "$HOME/.config/systemd/user" "$SCRATCH"
 install -m 644 "$repo_dir/deploy/user/tri-server.service" "$HOME/.config/systemd/user/tri-server.service"
@@ -125,6 +127,7 @@ WantedBy=default.target
 EOF
 systemctl --user daemon-reload
 systemctl --user enable --now tri-server.service "tri-client-$NODE_NAME.service"
+systemctl --user restart tri-server.service "tri-client-$NODE_NAME.service"
 
 cat <<EOF
 $NODE_NAME is ready. Check with: tri node
@@ -132,7 +135,7 @@ $NODE_NAME is ready. Check with: tri node
 On $PEER_NAME ($PEER_IP), run setup-peer-host.sh with:
   SERVER_IP=$SERVER_IP PEER_IP=$PEER_IP PEER_NAME=$PEER_NAME \\
   TRI_TLS_SERVER_FINGERPRINT=$fingerprint \\
-  TRI_NODE_TOKEN=<the $PEER_NAME line in $tokens_file> \\
+  TRI_NODE_TOKEN=<the token (second column) for $PEER_NAME in $tokens_file> \\
   bash setup-peer-host.sh
 Copy the token over a secure channel (e.g. ssh); it is not printed here.
 EOF

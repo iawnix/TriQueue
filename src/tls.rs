@@ -13,8 +13,10 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -31,12 +33,13 @@ pub fn fingerprint(der: &[u8]) -> String {
 }
 
 fn normalize_fingerprint(raw: &str) -> Result<Vec<u8>> {
-    let hex: String = raw
-        .trim()
-        .trim_start_matches("sha256:")
-        .chars()
-        .filter(|c| *c != ':')
-        .collect();
+    let trimmed = raw.trim();
+    let trimmed = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("sha256:") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let hex: String = trimmed.chars().filter(|c| *c != ':').collect();
     anyhow::ensure!(
         hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()),
         "TRI_TLS_SERVER_FINGERPRINT must be a SHA-256 fingerprint (64 hex digits, colons optional)"
@@ -72,8 +75,31 @@ pub fn server_acceptor_from_env() -> Result<Option<(tokio_rustls::TlsAcceptor, S
 
 pub fn server_acceptor(cert: &Path, key: &Path) -> Result<(tokio_rustls::TlsAcceptor, String)> {
     let certs = load_certs(cert)?;
-    let key = PrivateKeyDer::from_pem_file(key)
+    let mut key_file = std::fs::File::open(key)
+        .with_context(|| format!("opening private key {}", key.display()))?;
+    let meta = key_file
+        .metadata()
+        .with_context(|| format!("inspecting private key {}", key.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "TRI_TLS_KEY {} must be a regular file",
+        key.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            meta.mode() & 0o077 == 0,
+            "TRI_TLS_KEY {} must not be accessible by group or others (chmod 600)",
+            key.display()
+        );
+    }
+    let mut key_bytes = Vec::new();
+    key_file
+        .read_to_end(&mut key_bytes)
         .with_context(|| format!("reading private key {}", key.display()))?;
+    let key = PrivateKeyDer::from_pem_slice(&key_bytes)
+        .with_context(|| format!("parsing private key {}", key.display()))?;
     let fp = fingerprint(&certs[0]);
     let config = rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
@@ -144,15 +170,27 @@ impl ServerCertVerifier for PinnedVerifier {
     }
 }
 
+#[derive(Clone)]
 pub struct ClientTls {
     pub connector: tokio_rustls::TlsConnector,
     pub server_name: ServerName<'static>,
 }
 
+fn env_string_opt(key: &str) -> Result<Option<String>> {
+    match std::env::var_os(key) {
+        None => Ok(None),
+        Some(raw) => {
+            let value = raw
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("{key} is not valid UTF-8"))?;
+            let trimmed = value.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+    }
+}
+
 fn client_tls_from_env(addr: &str) -> Result<Option<ClientTls>> {
-    let pin = std::env::var("TRI_TLS_SERVER_FINGERPRINT")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let pin = env_string_opt("TRI_TLS_SERVER_FINGERPRINT")?;
     let ca = std::env::var_os("TRI_TLS_CA").filter(|v| !v.is_empty());
     let host = addr
         .rsplit_once(':')
@@ -160,10 +198,7 @@ fn client_tls_from_env(addr: &str) -> Result<Option<ClientTls>> {
         .unwrap_or(addr)
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let name = std::env::var("TRI_TLS_SERVER_NAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| host.to_owned());
+    let name = env_string_opt("TRI_TLS_SERVER_NAME")?.unwrap_or_else(|| host.to_owned());
     client_tls_config(pin.as_deref(), ca.as_deref().map(Path::new), &name)
 }
 
@@ -173,12 +208,15 @@ pub fn client_tls_config(
     ca: Option<&Path>,
     server_name: &str,
 ) -> Result<Option<ClientTls>> {
+    if pin.is_none() && ca.is_none() {
+        return Ok(None);
+    }
     let server_name = ServerName::try_from(server_name.to_owned())
         .with_context(|| format!("invalid TLS server name {server_name:?}"))?;
     let builder = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?;
     let config = match (pin, ca) {
-        (None, None) => return Ok(None),
+        (None, None) => unreachable!(),
         (Some(pin), _) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
@@ -200,11 +238,18 @@ pub fn client_tls_config(
     }))
 }
 
-/// Cached client TLS settings for the configured server address.
-pub fn client_tls(addr: &str) -> Result<Option<&'static ClientTls>> {
-    static CACHE: OnceLock<std::result::Result<Option<ClientTls>, String>> = OnceLock::new();
-    match CACHE.get_or_init(|| client_tls_from_env(addr).map_err(|e| format!("{e:#}"))) {
-        Ok(tls) => Ok(tls.as_ref()),
+type ClientTlsCache = Mutex<HashMap<String, std::result::Result<Option<ClientTls>, String>>>;
+
+/// Cached client TLS settings keyed by the server address.
+pub fn client_tls(addr: &str) -> Result<Option<ClientTls>> {
+    static CACHE: OnceLock<ClientTlsCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map
+        .entry(addr.to_owned())
+        .or_insert_with(|| client_tls_from_env(addr).map_err(|e| format!("{e:#}")));
+    match entry {
+        Ok(tls) => Ok(tls.clone()),
         Err(message) => anyhow::bail!("TLS configuration error: {message}"),
     }
 }
@@ -226,7 +271,17 @@ mod tests {
             normalize_fingerprint(&format!("sha256:{}", fp.to_uppercase())).unwrap(),
             normalize_fingerprint(&plain).unwrap()
         );
+        assert_eq!(
+            normalize_fingerprint(&format!("SHA256:{}", fp.to_uppercase())).unwrap(),
+            normalize_fingerprint(&plain).unwrap()
+        );
         assert!(normalize_fingerprint("abc").is_err());
+        // Plaintext mode (no pin, no CA) must not reject internal hostnames containing '_'.
+        assert!(
+            client_tls_config(None, None, "internal_host")
+                .unwrap()
+                .is_none()
+        );
     }
 
     fn openssl_cert(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
@@ -251,7 +306,15 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status()
             .ok()?;
-        status.success().then_some((cert, key))
+        if !status.success() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600));
+        }
+        Some((cert, key))
     }
 
     #[tokio::test]
@@ -265,6 +328,16 @@ mod tests {
             return;
         };
         let (acceptor, fp) = server_acceptor(&cert, &key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(
+                server_acceptor(&cert, &key).is_err(),
+                "group-readable private key must be rejected"
+            );
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         for (pin, should_connect) in [(fp.clone(), true), (fingerprint(b"other"), false)] {
             let client = client_tls_config(Some(&pin), None, "any-name")

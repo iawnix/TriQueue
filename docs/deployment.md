@@ -93,7 +93,7 @@ the clients:
 
 ```bash
 sudo bash deploy/gen-tls-cert.sh /etc/tri/tls tri-server.example 192.0.2.10
-sudo chown -R root:tri /etc/tri/tls && sudo chmod 750 /etc/tri/tls && sudo chmod 640 /etc/tri/tls/server.key
+sudo chown -R tri:root /etc/tri/tls && sudo chmod 700 /etc/tri/tls && sudo chmod 600 /etc/tri/tls/server.key
 ```
 
 ```bash
@@ -134,8 +134,9 @@ sudo tri user add alice --email alice@example.com --mail-type end,fail
 
 This creates a dedicated low-privilege `tri` service user/group, binds
 `/run/tri/server.sock` with mode `0660`, and stores `/etc/tri/server.env` with
-mode `640` (`root:tri`). When `TRI_SOCKET` is unset, CLI tools check
-`$XDG_RUNTIME_DIR/tri/server.sock` and fall back to `/run/tri/server.sock`.
+mode `600` (`root:root`). When `TRI_SOCKET` is unset, CLI tools check
+`$XDG_RUNTIME_DIR/tri/server.sock` (or `/run/user/<uid>/tri/server.sock` when
+`XDG_RUNTIME_DIR` is unset) and fall back to `/run/tri/server.sock`.
 
 Because the CLI only uses this local socket, users run `tri` on the server host
 (for example over SSH); compute nodes do not accept CLI commands. `tri log` and
@@ -282,6 +283,7 @@ replace the address, token, resource counts, and scratch path:
 ```ini
 TRI_SERVER_ADDR=192.0.2.10:7400
 TRI_NODE_TOKEN=replace-with-your-generated-token
+TRI_TLS_SERVER_FINGERPRINT=replace-with-server-cert-fingerprint
 TRI_NODE=worker-1
 TRI_NODE_CPUS=4
 TRI_NODE_MEMORY=8G
@@ -366,12 +368,13 @@ longer match. Stopping a client service alone does not necessarily stop its task
 units. To shut down deliberately, stop submitting work and let jobs finish or
 request cancellation and verify confirmation before stopping the services.
 
-Protocol version 3 adds multi-user RBAC over Unix `SO_PEERCRED`, node-only TCP
-isolation, `tri user` account management, and asynchronous SMTP notifications.
-Back up the database and update server, compute clients, and CLI tools together;
-version 1 and 2 clients cannot renew against a version 3 server. Expired
-executions keep their reservations and quarantine their node until reconciled or
-confirmed stopped. Node registration alone does not clear this quarantine.
+Protocol version 4 adds multi-user RBAC over Unix `SO_PEERCRED`, node-only TCP
+isolation, optional node TLS and per-node tokens, `tri user` account management,
+and asynchronous SMTP notifications. Back up the database and update server,
+compute clients, and CLI tools together; older clients (versions 1–3) cannot
+talk to a version 4 server. Expired executions keep their reservations and
+quarantine their node until reconciled or confirmed stopped. Node registration
+alone does not clear this quarantine.
 
 See the [reference](reference.md#leases-and-resource-enforcement) for lease
 expiry, retry behavior, and cancellation migration details.

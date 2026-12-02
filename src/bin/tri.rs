@@ -536,6 +536,9 @@ async fn run_show(args: ShowArgs, json: bool) -> Result<()> {
 }
 
 fn drain_log(path: &str, offset: &mut u64, ignore_missing: bool) -> Result<()> {
+    if path == "<hidden>" || path.is_empty() {
+        bail!("the log path of another user's task is not visible to you");
+    }
     match fs::File::open(path) {
         Ok(mut file) => {
             file.seek(SeekFrom::Start(*offset))?;
@@ -550,9 +553,6 @@ fn drain_log(path: &str, offset: &mut u64, ignore_missing: bool) -> Result<()> {
             Ok(())
         }
         Err(error) if ignore_missing && error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) if path == "<hidden>" => {
-            bail!("the log path of another user's task is not visible to you")
-        }
         Err(error) if error.kind() == ErrorKind::NotFound => bail!(
             "{path} does not exist on this host; the task may not have written output yet, or its log is on a node's local disk rather than storage shared with this host"
         ),

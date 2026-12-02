@@ -3,7 +3,7 @@ use crate::model::{NodeInfo, Task, TaskId, TaskState};
 use crate::output::format_bytes;
 use crate::protocol::{Request, Response};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -102,11 +102,17 @@ impl App {
         }
         if let Some(message) = error_message {
             self.message = message;
-        } else if self.message == "connecting" || self.message.starts_with("refresh failed:") {
+        } else if self.message == "connecting"
+            || self.message == "refreshing…"
+            || self.message.starts_with("refresh failed:")
+        {
             self.message = "connected".into();
         }
         if self.tasks.is_empty() {
             self.table_state.select(None);
+            if matches!(self.overlay, Overlay::Detail) {
+                self.overlay = Overlay::None;
+            }
         } else if let Some(prev_id) = prev_selected_id
             && let Some(idx) = self.tasks.iter().position(|t| t.id == prev_id)
         {
@@ -118,18 +124,6 @@ impl App {
                 .unwrap_or(0)
                 .min(self.tasks.len() - 1);
             self.table_state.select(Some(clamped));
-        }
-        if let Overlay::Log {
-            path, lines, error, ..
-        } = &mut self.overlay
-        {
-            match read_log_tail(path) {
-                Ok(tail) => {
-                    *lines = tail;
-                    *error = None;
-                }
-                Err(e) => *error = Some(e),
-            }
         }
     }
 
@@ -242,7 +236,9 @@ fn read_log_tail(path: &str) -> Result<Vec<String>, String> {
     file.seek(SeekFrom::Start(start))
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    file.take(LOG_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     if start > 0 && !lines.is_empty() {
@@ -283,6 +279,17 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn spawn_log_tail(
+    task_id: TaskId,
+    path: String,
+    tx: tokio::sync::mpsc::Sender<(TaskId, Result<Vec<String>, String>)>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = read_log_tail(&path);
+        let _ = tx.blocking_send((task_id, result));
+    });
+}
+
 pub async fn run() -> Result<()> {
     let mut guard = TerminalGuard::enter()?;
     let mut app = App {
@@ -303,24 +310,81 @@ pub async fn run() -> Result<()> {
     let kick = std::sync::Arc::new(tokio::sync::Notify::new());
     let (snapshot_tx, mut snapshot_rx) = tokio::sync::mpsc::channel(4);
     let (message_tx, mut message_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (log_tx, mut log_rx) =
+        tokio::sync::mpsc::channel::<(TaskId, Result<Vec<String>, String>)>(4);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Result<Event>>(32);
+    let stop_events = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_events_flag = stop_events.clone();
+    std::thread::spawn(move || {
+        while !stop_events_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => {
+                    let ev = event::read().map_err(anyhow::Error::from);
+                    if event_tx.blocking_send(ev).is_err() {
+                        break;
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = event_tx.blocking_send(Err(error.into()));
+                    break;
+                }
+            }
+        }
+    });
+    struct StopGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _stop_guard = StopGuard(stop_events);
     spawn_fetcher(filter_rx, kick.clone(), snapshot_tx);
     loop {
-        while let Ok(snapshot) = snapshot_rx.try_recv() {
-            app.apply(snapshot);
-        }
-        while let Ok(message) = message_rx.try_recv() {
-            app.message = message;
-        }
         guard.terminal.draw(|frame| draw(frame, &mut app))?;
-        // Short poll keeps the UI responsive to background updates.
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
-        }
-        let Event::Key(key) = event::read()? else {
-            continue;
+        let key = tokio::select! {
+            Some(snapshot) = snapshot_rx.recv() => {
+                app.apply(snapshot);
+                if let Overlay::Log { task_id, path, .. } = &app.overlay {
+                    spawn_log_tail(*task_id, path.clone(), log_tx.clone());
+                }
+                continue;
+            }
+            Some(message) = message_rx.recv() => {
+                app.message = message;
+                continue;
+            }
+            Some((task_id, result)) = log_rx.recv() => {
+                if let Overlay::Log {
+                    task_id: current_id,
+                    lines,
+                    error,
+                    ..
+                } = &mut app.overlay
+                    && *current_id == task_id
+                {
+                    match result {
+                        Ok(tail) => {
+                            *lines = tail;
+                            *error = None;
+                        }
+                        Err(e) => *error = Some(e),
+                    }
+                }
+                continue;
+            }
+            ev = event_rx.recv() => match ev {
+                Some(Ok(Event::Key(key))) => key,
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => return Err(error),
+                None => return Ok(()),
+            },
         };
         if key.kind != KeyEventKind::Press {
             continue;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Ok(());
         }
         if let Some(pending_id) = app.confirm_cancel {
             app.confirm_cancel = None;
@@ -379,17 +443,15 @@ pub async fn run() -> Result<()> {
             }
             KeyCode::Char('l') => {
                 if let Some(task) = app.selected_task() {
+                    let task_id = task.id;
                     let path = task.stdout_path.clone();
-                    let (lines, error) = match read_log_tail(&path) {
-                        Ok(lines) => (lines, None),
-                        Err(error) => (Vec::new(), Some(error)),
-                    };
                     app.overlay = Overlay::Log {
-                        task_id: task.id,
-                        path,
-                        lines,
-                        error,
+                        task_id,
+                        path: path.clone(),
+                        lines: Vec::new(),
+                        error: Some("loading log…".into()),
                     };
+                    spawn_log_tail(task_id, path, log_tx.clone());
                 }
             }
             KeyCode::Char('a') => {
@@ -772,15 +834,7 @@ fn draw_detail_modal(frame: &mut ratatui::Frame<'_>, app: &App) {
     let Some(task) = app.selected_task() else {
         return;
     };
-    let area = frame.area();
-    let popup_w = area.width.saturating_sub(8).clamp(40, 96);
-    let popup_h = area.height.saturating_sub(6).clamp(12, 22);
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(popup_w)) / 2,
-        y: area.y + (area.height.saturating_sub(popup_h)) / 2,
-        width: popup_w,
-        height: popup_h,
-    };
+    let popup = centered(frame.area(), 96, 22);
     let mut lines = vec![
         Line::from(format!(
             "Owner:    {}   State: {}   Attempt: {}",
@@ -937,7 +991,7 @@ fn draw_log_modal(
     };
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(body).block(
+        Paragraph::new(body).wrap(Wrap { trim: false }).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(CYAN))

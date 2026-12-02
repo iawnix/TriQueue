@@ -16,7 +16,7 @@ fn node_auth_token() -> Option<String> {
 }
 
 pub async fn local(request: &Request) -> Result<Response> {
-    let socket = if std::env::var_os("TRI_SOCKET").is_some() {
+    let socket = if std::env::var_os("TRI_SOCKET").is_some_and(|v| !v.is_empty()) {
         socket_path()
     } else {
         let preferred = socket_path();
@@ -61,7 +61,23 @@ pub async fn tcp(request: &Request) -> Result<Response> {
                     .with_context(|| format!("TLS handshake with {addr}"))?;
                 exchange_with_token(stream, request, node_auth_token()).await
             }
-            None => exchange_with_token(stream, request, node_auth_token()).await,
+            None => {
+                let is_root = unsafe { libc::geteuid() == 0 };
+                let insecure_ok = std::env::var("TRI_ALLOW_INSECURE_TRANSPORT")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                if is_root && !insecure_ok {
+                    let peer_ip = stream
+                        .peer_addr()
+                        .context("inspecting connected server address")?
+                        .ip();
+                    anyhow::ensure!(
+                        peer_ip.is_loopback(),
+                        "refusing plaintext connection from root client to non-loopback peer {peer_ip} ({addr}); configure TLS or set TRI_ALLOW_INSECURE_TRANSPORT=1"
+                    );
+                }
+                exchange_with_token(stream, request, node_auth_token()).await
+            }
         }
     })
     .await

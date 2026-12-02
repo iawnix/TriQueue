@@ -86,15 +86,26 @@ impl NodeAuth {
 }
 
 pub(super) fn load_node_tokens(path: &std::path::Path) -> Result<Vec<(String, String)>> {
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("reading TRI_NODE_TOKENS_FILE {}", path.display()))?;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening TRI_NODE_TOKENS_FILE {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspecting TRI_NODE_TOKENS_FILE {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "TRI_NODE_TOKENS_FILE {} must be a regular file",
+        path.display()
+    );
     anyhow::ensure!(
         meta.mode() & 0o077 == 0,
         "TRI_NODE_TOKENS_FILE {} must not be accessible by group or others (chmod 600)",
         path.display()
     );
-    let content = std::fs::read_to_string(path)?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .with_context(|| format!("reading TRI_NODE_TOKENS_FILE {}", path.display()))?;
     let mut entries: Vec<(String, String)> = Vec::new();
     for (index, line) in content.lines().enumerate() {
         let line = line.trim();
@@ -123,6 +134,11 @@ pub(super) fn load_node_tokens(path: &std::path::Path) -> Result<Vec<(String, St
         );
         entries.push((name.to_owned(), token.to_owned()));
     }
+    anyhow::ensure!(
+        !entries.is_empty(),
+        "TRI_NODE_TOKENS_FILE {} contains no node token entries",
+        path.display()
+    );
     Ok(entries)
 }
 
@@ -299,10 +315,30 @@ pub(super) async fn handle_stream<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    handle_stream_with_deadline(
+        server,
+        stream,
+        peer,
+        auth,
+        tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+pub(super) async fn handle_stream_with_deadline<S>(
+    server: Server,
+    stream: S,
+    peer: PeerKind,
+    auth: Arc<NodeAuth>,
+    handshake_deadline: tokio::time::Instant,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
-    let caller = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
+    let caller = tokio::time::timeout_at(
+        handshake_deadline,
         handshake(&server, &mut reader, &mut writer, peer, &auth),
     )
     .await
@@ -343,24 +379,30 @@ pub(super) fn classify_error(error: &anyhow::Error) -> ApiError {
 
 pub(super) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub(super) const STREAM_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const STREAM_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_CONSECUTIVE_EMPTY_LINES: usize = 8;
 
 pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= (a ^ b) as usize;
+    let left_hash = ring::digest::digest(&ring::digest::SHA256, left);
+    let right_hash = ring::digest::digest(&ring::digest::SHA256, right);
+    let mut diff = 0u8;
+    for (&a, &b) in left_hash.as_ref().iter().zip(right_hash.as_ref().iter()) {
+        diff |= std::hint::black_box(a ^ b);
     }
-    diff == 0
+    diff == 0 && left.len() == right.len()
 }
 
 pub(super) async fn read_request<R>(reader: &mut BufReader<R>) -> Result<Option<Request>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    let deadline = tokio::time::Instant::now() + STREAM_READ_TIMEOUT;
+    let mut empty_lines = 0usize;
     loop {
         let mut buf = Vec::new();
         let mut found_newline = false;
         while !found_newline {
-            let available = match tokio::time::timeout(STREAM_READ_TIMEOUT, reader.fill_buf())
+            let available = match tokio::time::timeout_at(deadline, reader.fill_buf())
                 .await
                 .context("request read timed out")?
             {
@@ -394,6 +436,11 @@ where
         }
         let line = std::str::from_utf8(&buf).context("request is not valid UTF-8")?;
         if line.trim().is_empty() {
+            empty_lines += 1;
+            anyhow::ensure!(
+                empty_lines <= MAX_CONSECUTIVE_EMPTY_LINES,
+                "too many consecutive empty lines"
+            );
             continue;
         }
         return Ok(Some(
@@ -406,9 +453,12 @@ pub(super) async fn write_response<W>(writer: &mut W, response: &Response) -> Re
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    writer
-        .write_all((serde_json::to_string(response)? + "\n").as_bytes())
-        .await?;
-    writer.flush().await?;
+    let payload = serde_json::to_string(response)? + "\n";
+    tokio::time::timeout(STREAM_WRITE_TIMEOUT, async {
+        writer.write_all(payload.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .context("response write timed out")??;
     Ok(())
 }

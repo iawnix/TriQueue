@@ -27,9 +27,16 @@ impl Store {
         ensure_parent(db_path)?;
         let conn = Connection::open(db_path)
             .with_context(|| format!("opening database {}", db_path.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        // Check schema version before running any DDL or triggers so an older binary
+        // cannot mutate a newer database before refusing to open it.
+        let existing_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(
+            (0..=SCHEMA_VERSION).contains(&existing_version),
+            "database schema version {existing_version} is newer than this tri-server supports ({SCHEMA_VERSION}); upgrade tri-server"
+        );
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;
              PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS tasks (
@@ -228,11 +235,6 @@ impl Store {
                 )
                 .optional()?
         {
-            crate::api_ensure!(
-                stored_fingerprint == receipt_digest,
-                request_id_reused,
-                "request_id_reused: request_id belongs to a different submission"
-            );
             let task = tx
                 .query_row(
                     "SELECT * FROM tasks WHERE id=?1",
@@ -242,9 +244,9 @@ impl Store {
                 .optional()?
                 .context("submission receipt points to a missing task")?;
             crate::api_ensure!(
-                task.owner.as_deref() == owner,
+                task.owner.as_deref() == owner && stored_fingerprint == receipt_digest,
                 request_id_reused,
-                "request_id_reused: request_id belongs to a different user"
+                "request_id_reused: request_id belongs to a different submission"
             );
             tx.commit()?;
             return Ok((task, false));
@@ -471,11 +473,12 @@ impl Store {
     }
 
     pub fn complete_with_changed(&self, result: &TaskResult) -> Result<(Option<Task>, bool)> {
-        anyhow::ensure!(
+        crate::api_ensure!(
             matches!(
                 result.state,
                 TaskState::Done | TaskState::Fail | TaskState::Cancel | TaskState::TimedOut
             ),
+            invalid_request,
             "completion must report a terminal execution state"
         );
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -545,6 +548,9 @@ impl Store {
     }
 
     pub fn dependency_status(&self, task: &Task) -> Result<DependencyStatus> {
+        if task.spec.depends_on.is_empty() {
+            return Ok(DependencyStatus::Ready);
+        }
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut waiting = false;
         for dependency in &task.spec.depends_on {
@@ -580,11 +586,14 @@ impl Store {
 
     pub fn block(&self, id: TaskId, reason: &str) -> Result<Option<Task>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE tasks SET state='blocked', finished_at=?1, error=?2 WHERE id=?3 AND state='wait'",
             params![now_string(), reason, id],
         )?;
         drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
         self.get(id)
     }
 
@@ -788,14 +797,22 @@ impl Store {
 
     pub fn load_nodes(&self) -> Result<Vec<crate::model::NodeInfo>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut stmt = conn.prepare("SELECT info_json FROM nodes ORDER BY name")?;
+        let mut stmt = conn.prepare("SELECT name, info_json FROM nodes ORDER BY name")?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|json| serde_json::from_str(&json).ok())
-            .collect())
+        let mut nodes = Vec::with_capacity(rows.len());
+        for (name, json) in rows {
+            match serde_json::from_str(&json) {
+                Ok(node) => nodes.push(node),
+                Err(error) => {
+                    tracing::warn!(%name, error = %error, "ignoring corrupted persisted node record");
+                }
+            }
+        }
+        Ok(nodes)
     }
 
     pub fn has_users(&self) -> Result<bool> {
@@ -1163,7 +1180,7 @@ fn receipt_digest(spec_json: &str) -> String {
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     anyhow::ensure!(
-        version <= SCHEMA_VERSION,
+        (0..=SCHEMA_VERSION).contains(&version),
         "database schema version {version} is newer than this tri-server supports ({SCHEMA_VERSION}); upgrade tri-server"
     );
     if version >= SCHEMA_VERSION {
@@ -1171,6 +1188,15 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| -> Result<()> {
+        // Re-read inside the write transaction so concurrent openers cannot migrate twice.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        anyhow::ensure!(
+            (0..=SCHEMA_VERSION).contains(&version),
+            "database schema version {version} is newer than this tri-server supports ({SCHEMA_VERSION}); upgrade tri-server"
+        );
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
         if version < 1 {
             // v1: baseline (column probes above).
         }
@@ -2195,10 +2221,28 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
+        // Sentinel trigger proves Store::open rejects forward versions before mutating triggers/DDL.
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS task_changed;
+             CREATE TRIGGER task_changed AFTER UPDATE ON tasks BEGIN SELECT 1; END;",
+        )
+        .unwrap();
         drop(conn);
         drop(store);
         let err = Store::open(&db, &root.join("data")).err().unwrap();
         assert!(err.to_string().contains("newer than this tri-server"));
+        let conn = Connection::open(&db).unwrap();
+        let trigger_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='task_changed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            trigger_sql.contains("SELECT 1"),
+            "rejected forward-version open must not overwrite existing triggers"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

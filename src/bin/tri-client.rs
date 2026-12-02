@@ -566,12 +566,19 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let gpu_devices = if args.gpu_devices.is_empty() {
+    let explicit_gpu_devices: Vec<String> = args
+        .gpu_devices
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let gpu_devices = if explicit_gpu_devices.is_empty() {
         (0..args.gpus)
             .map(|index| format!("/dev/nvidia{index}"))
             .collect()
     } else {
-        args.gpu_devices.clone()
+        explicit_gpu_devices
     };
     anyhow::ensure!(
         gpu_devices.len() >= args.gpus as usize,
@@ -855,13 +862,11 @@ async fn check_transport_security(system_manager: bool) -> Result<()> {
     if tri::tls::client_tls(&addr)?.is_some() {
         return Ok(());
     }
-    let loopback = match tokio::net::lookup_host(&addr).await {
-        Ok(addrs) => {
-            let addrs: Vec<_> = addrs.collect();
-            !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
-        }
-        Err(_) => false,
-    };
+    // Only exempt literal loopback socket addresses (e.g. 127.0.0.1:7400 or [::1]:7400)
+    // so DNS rebinding cannot bypass the root-client TLS requirement between startup and RPCs.
+    let loopback = addr
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|sa| sa.ip().is_loopback());
     if loopback {
         return Ok(());
     }
@@ -1247,8 +1252,11 @@ async fn reconcile_units(
     }
     for unit in stop {
         tracing::warn!(%unit, "reconciliation stopping obsolete or unrecognized task unit");
-        if let Err(error) = stop_task_unit(&unit).await {
-            tracing::warn!(error = %format_args!("{error:#}"), %unit, "failed to stop orphan task unit");
+        match stop_task_unit(&unit).await {
+            Ok(()) => reset_failed_task_unit(&unit).await,
+            Err(error) => {
+                tracing::warn!(error = %format_args!("{error:#}"), %unit, "failed to stop orphan task unit");
+            }
         }
     }
     for task in adopt {
@@ -1362,17 +1370,22 @@ async fn verify_adopted_unit(unit: &str, task: &tri::model::Task) -> VerifyOutco
 }
 
 async fn list_task_units() -> Result<(Vec<ObservedUnit>, Vec<String>)> {
-    let output = systemctl_command()
-        .args([
-            "list-units",
-            "--all",
-            "--plain",
-            "--no-legend",
-            "tri-task-*.service",
-        ])
-        .output()
-        .await
-        .context("listing tri task units")?;
+    let output = timeout(
+        Duration::from_secs(10),
+        systemctl_command()
+            .kill_on_drop(true)
+            .args([
+                "list-units",
+                "--all",
+                "--plain",
+                "--no-legend",
+                "tri-task-*.service",
+            ])
+            .output(),
+    )
+    .await
+    .context("listing tri task units timed out")?
+    .context("listing tri task units")?;
     anyhow::ensure!(
         output.status.success(),
         "systemctl could not list task units: {}",
@@ -1571,12 +1584,20 @@ async fn stop_task_unit(unit: &str) -> Result<()> {
     Ok(())
 }
 
+async fn reset_failed_task_unit(unit: &str) {
+    let _ = timeout(
+        Duration::from_secs(5),
+        systemctl_command()
+            .kill_on_drop(true)
+            .args(["reset-failed", &format!("{unit}.service")])
+            .status(),
+    )
+    .await;
+}
+
 async fn cleanup_task_unit(unit: &str) {
     let _ = stop_task_unit(unit).await;
-    let _ = systemctl_command()
-        .args(["reset-failed", &format!("{unit}.service")])
-        .status()
-        .await;
+    reset_failed_task_unit(unit).await;
 }
 
 #[cfg(test)]

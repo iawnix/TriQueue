@@ -5,7 +5,7 @@
 # Usage (as the same account name as on the server host, with sudo rights):
 #   SERVER_IP=192.0.2.10 PEER_IP=192.0.2.11 \
 #   TRI_TLS_SERVER_FINGERPRINT=<printed by setup-server-host.sh> \
-#   TRI_NODE_TOKEN=<this node's line in the server's node-tokens file> \
+#   TRI_NODE_TOKEN=<this node's token (second column) from the server's node-tokens file> \
 #   bash setup-peer-host.sh
 #
 # Optional variables (defaults in brackets):
@@ -27,7 +27,11 @@ NODE_MEMORY=${NODE_MEMORY:-1G}
 NODE_GPUS=${NODE_GPUS:-0}
 account=$(id -un)
 
-sudo install -d -o "$account" -g "$(id -gn)" "$SOFT_DIR" "$DATA_DIR" "$SCRATCH"
+for dir in "$SOFT_DIR" "$DATA_DIR" "$SCRATCH"; do
+  if ! mountpoint -q "$dir" 2>/dev/null; then
+    sudo install -d -o "$account" -g "$(id -gn)" "$dir"
+  fi
+done
 
 if [[ -L "$HOME/DATA" ]]; then
   [[ "$(readlink "$HOME/DATA")" == "$DATA_DIR" ]] || {
@@ -69,5 +73,6 @@ install -m 644 "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)/dep
   "$HOME/.config/systemd/user/tri-client.service"
 systemctl --user daemon-reload
 systemctl --user enable --now tri-client.service
+systemctl --user restart tri-client.service
 
 echo "$PEER_NAME is ready. Check with 'tri node' on the server host."

@@ -199,11 +199,19 @@ impl Server {
         let mut reaper_shutdown = shutdown_rx.clone();
         let reaper_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(error) = reaper.reap_expired() {
-                            tracing::warn!(error = %format_args!("{error:#}"), "failed to reap expired task leases");
+                        let reaper = reaper.clone();
+                        match tokio::task::spawn_blocking(move || reaper.reap_expired()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::warn!(error = %format_args!("{error:#}"), "failed to reap expired task leases");
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = %format_args!("{error:#}"), "reaper task panicked");
+                            }
                         }
                     }
                     _ = reaper_shutdown.changed() => break,
@@ -254,7 +262,10 @@ impl Server {
                                 }
                             });
                         }
-                        Err(error) => tracing::error!(error = %format_args!("{error:#}"), "Unix accept failed"),
+                        Err(error) => {
+                            tracing::error!(error = %format_args!("{error:#}"), "Unix accept failed");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }
@@ -291,15 +302,42 @@ impl Server {
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _peer_guard = peer_guard;
+                            let handshake_deadline =
+                                tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
                             let result = match tls_acceptor {
                                 Some(acceptor) => {
-                                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                                        Ok(Ok(stream)) => handle_stream(server, stream, PeerKind::Tcp, node_auth).await,
-                                        Ok(Err(error)) => Err(anyhow::Error::new(error).context("TLS handshake failed")),
+                                    match tokio::time::timeout_at(
+                                        handshake_deadline,
+                                        acceptor.accept(stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(stream)) => {
+                                            handle_stream_with_deadline(
+                                                server,
+                                                stream,
+                                                PeerKind::Tcp,
+                                                node_auth,
+                                                handshake_deadline,
+                                            )
+                                            .await
+                                        }
+                                        Ok(Err(error)) => {
+                                            Err(anyhow::Error::new(error).context("TLS handshake failed"))
+                                        }
                                         Err(_) => Err(anyhow::anyhow!("TLS handshake timed out")),
                                     }
                                 }
-                                None => handle_stream(server, stream, PeerKind::Tcp, node_auth).await,
+                                None => {
+                                    handle_stream_with_deadline(
+                                        server,
+                                        stream,
+                                        PeerKind::Tcp,
+                                        node_auth,
+                                        handshake_deadline,
+                                    )
+                                    .await
+                                }
                             };
                             if let Err(error) = result {
                                 tracing::warn!(%peer, error = %format_args!("{error:#}"), "TCP request failed");
@@ -513,11 +551,25 @@ impl Server {
             },
             Request::History { id } => {
                 let mut history = self.store.history(id)?;
+                let owner = self
+                    .store
+                    .get(id)?
+                    .and_then(|task| task.owner)
+                    .or_else(|| history.attempts.first().and_then(|t| t.owner.clone()));
+                let can_view = caller.is_admin()
+                    || (caller.username().is_some() && owner.as_deref() == caller.username());
                 history.attempts = history
                     .attempts
                     .into_iter()
                     .map(|task| task.redacted_for_viewer(caller.username(), caller.is_admin()))
                     .collect();
+                if !can_view {
+                    for event in &mut history.events {
+                        if event.detail.is_some() {
+                            event.detail = Some("<hidden>".to_owned());
+                        }
+                    }
+                }
                 Ok(Response::History(history))
             }
             Request::ConfirmStopped {
@@ -545,10 +597,16 @@ impl Server {
                 Ok(Response::Task(task))
             }
             Request::GetExternal { external_id } => match self.store.get_external(&external_id)? {
-                Some(task) => Ok(Response::Task(
-                    task.redacted_for_viewer(caller.username(), caller.is_admin()),
-                )),
-                None => Ok(Response::Error(ApiError::not_found(format!(
+                Some(task)
+                    if caller.is_admin()
+                        || (caller.username().is_some()
+                            && task.owner.as_deref() == caller.username()) =>
+                {
+                    Ok(Response::Task(
+                        task.redacted_for_viewer(caller.username(), caller.is_admin()),
+                    ))
+                }
+                _ => Ok(Response::Error(ApiError::not_found(format!(
                     "external_id {external_id:?} does not exist"
                 )))),
             },
@@ -829,8 +887,13 @@ impl Server {
         };
         let target = if let Some(raw) = recipient {
             validate_email(&raw, &self.allowed_mail_domains)?
-        } else if let Some(username) = caller.username()
-            && let Some(user) = self.store.get_user(username)?
+        } else if let Some(username) = caller.username().map(str::to_owned)
+            && let Some(user) = {
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || store.get_user(&username))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("user lookup panicked: {error}"))??
+            }
             && let Some(email) = user.email
         {
             email
@@ -1030,12 +1093,14 @@ impl Server {
         // Serialize scheduling decisions (two concurrent claims must not pick the same
         // free CPUs) without holding the node map lock during database work.
         let _schedule = self.schedule_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let node = {
+        let (node, online_nodes) = {
             let nodes = self.nodes.lock().expect("nodes mutex poisoned");
-            match nodes.get(node_name) {
+            let current = match nodes.get(node_name) {
                 Some(node) if node.online => node.clone(),
                 _ => return Ok(None),
-            }
+            };
+            let online: Vec<NodeInfo> = nodes.values().filter(|n| n.online).cloned().collect();
+            (current, online)
         };
         let expired = self.store.reap_expired(crate::now_seconds())?;
         if let Err(error) = self.notify_quarantine(&expired) {
@@ -1070,7 +1135,13 @@ impl Server {
             .filter(|task| node_supports_owner(&node, task.owner.as_deref()))
             .filter(|task| fits_node_total(&node, task))
             .collect();
-        candidates.sort_by_key(|task| (usage.rank(task.owner.as_deref()), task.id));
+        let is_gpu_node = node.gpu_total > 0;
+        candidates.sort_by_key(|task| {
+            (
+                usage.rank_for_node(task.owner.as_deref(), is_gpu_node),
+                task.id,
+            )
+        });
 
         let mut ready = Vec::new();
         for task in candidates {
@@ -1087,43 +1158,33 @@ impl Server {
             }
         }
 
-        // Anti-starvation: once the oldest ready task has waited past the threshold and
-        // still does not fit, stop backfilling this node so its resources can drain.
-        let reserved = policy.reserve_after_seconds.and_then(|threshold| {
-            ready
-                .iter()
-                .filter(|task| usage.within_caps(policy, task))
-                .min_by_key(|task| task.id)
-                .filter(|task| {
-                    let waited = now.saturating_sub(task.created_at.parse().unwrap_or(now));
-                    waited >= threshold
-                })
-                .copied()
-        });
-
+        // Fair-share + anti-starvation: walk ready tasks in fair-share order. If a task
+        // cannot currently fit AND has waited past the reserve threshold AND this node is
+        // its designated reservation target, stop backfilling lower-priority tasks behind it.
         for task in ready {
-            if let Some(reserved) = reserved
-                && reserved.id != task.id
-            {
-                continue;
-            }
             if !usage.within_caps(policy, task) {
                 continue;
             }
-            if task.spec.requested_cpu > available_cpu
-                || task.spec.requested_mem_bytes > available_mem
-                || task.spec.requested_gpus > available_gpus
-            {
-                continue;
-            }
-            let Some(cpus) =
-                first_free_range(node.cpu_total, task.spec.requested_cpu, &allocation.cpus)
-            else {
-                continue;
+            let fits_now = task.spec.requested_cpu <= available_cpu
+                && task.spec.requested_mem_bytes <= available_mem
+                && task.spec.requested_gpus <= available_gpus;
+            let assigned = if fits_now {
+                first_free_range(node.cpu_total, task.spec.requested_cpu, &allocation.cpus).zip(
+                    first_free_range(node.gpu_total, task.spec.requested_gpus, &allocation.gpus),
+                )
+            } else {
+                None
             };
-            let Some(gpus) =
-                first_free_range(node.gpu_total, task.spec.requested_gpus, &allocation.gpus)
-            else {
+            let Some((cpus, gpus)) = assigned else {
+                if let Some(threshold) = policy.reserve_after_seconds {
+                    let waited = now.saturating_sub(task.created_at.parse().unwrap_or(now));
+                    if waited >= threshold
+                        && reservation_target_node(task, &online_nodes, &active_tasks)
+                            == Some(node_name)
+                    {
+                        break;
+                    }
+                }
                 continue;
             };
             if let Some(task) = self.store.claim(task.id, node_name, &cpus, &gpus)? {
@@ -1165,7 +1226,9 @@ impl Server {
         let mut nodes = self.nodes.lock().expect("nodes mutex poisoned");
         for node in nodes.values_mut() {
             let last_seen = node.last_seen.parse::<u64>().unwrap_or(0);
-            node.online = now.saturating_sub(last_seen) <= LEASE_SECONDS;
+            if node.online && now.saturating_sub(last_seen) > LEASE_SECONDS {
+                node.online = false;
+            }
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ See the [usage guide](usage.md) for examples and the
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, or `/run/user/<uid>/tri/server.sock` if unset | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
+| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, `/run/user/<uid>/tri/server.sock`, then `/run/tri/server.sock` (CLI fallback) | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
 | `TRI_SOCKET_MODE` | `0600` | Octal permission mode for the server Unix socket (e.g. `0666` or `0660` for multi-user) |
 | `TRI_SERVER_ADDR` | `127.0.0.1:7400` | Server TCP bind address and destination for compute clients |
 | `TRI_NODE_TOKEN` | Unset (falls back to `TRI_AUTH_TOKEN`) | Shared token for compute-node TCP authentication (required when binding non-loopback) |
@@ -285,8 +285,8 @@ This release uses protocol version **4**. The message format is unchanged by
 TLS: when `TRI_TLS_CERT`/`TRI_TLS_KEY` are set, the same newline-delimited JSON
 runs inside TLS on the node port, and plaintext clients are rejected. Back up the SQLite database with its
 SQLite backup mechanism (or stop the server before copying the database and
-WAL files). Upgrade the server, all clients, and CLI tools together. Version 1
-and version 2 clients cannot renew leases against a version 3 server; a partial
+WAL files). Upgrade the server, all clients, and CLI tools together. Earlier
+clients (versions 1–3) cannot renew leases against a version 4 server; a partial
 upgrade can leave nodes quarantined. Database migration happens automatically on
 startup. Do not roll back only the server binary against the migrated database.
 

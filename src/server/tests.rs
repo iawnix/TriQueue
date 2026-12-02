@@ -1611,8 +1611,227 @@ fn node_registrations_survive_restart_as_offline() {
         !node.online,
         "persisted nodes start offline until they check in"
     );
+    // Reaping immediately after restart must not flip persisted offline nodes back online.
+    server.reap_expired().unwrap();
+    assert!(
+        !node_view(&server).online,
+        "reap_expired must not mark a persisted offline node online"
+    );
     // Offline nodes are never scheduled.
     assert!(server.poll("fed1").unwrap().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fair_share_is_not_overridden_by_heavy_user_starvation() {
+    let (mut server, root) = test_server("fair-vs-reserve");
+    server.scheduler_policy.reserve_after_seconds = Some(60);
+    // Heavy user occupies 20 of 24 CPUs and has an aged queued 8-CPU task.
+    submit_as(&server, "heavy", "running", 20);
+    let _running = poll_assignment(&server).unwrap();
+    let heavy_queued = submit_as(&server, "heavy", "aged", 8);
+    {
+        let old = (crate::now_seconds() - 120).to_string();
+        let conn = rusqlite::Connection::open(root.join("tri.db")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_at=?1 WHERE id=?2",
+            rusqlite::params![old, heavy_queued.id],
+        )
+        .unwrap();
+    }
+    // Idle user submits a 2-CPU task that fits immediately; it must not be blocked by heavy's backlog.
+    let idle = submit_as(&server, "idle", "small", 2);
+    assert_eq!(poll_assignment(&server).unwrap().task.id, idle.id);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn multi_node_reservation_drains_only_one_node() {
+    let (mut server, root) = test_server("multi-node-reserve");
+    server.scheduler_policy.reserve_after_seconds = Some(60);
+    // Register a second CPU-only node `fed2` alongside GPU node `fed1`.
+    server
+        .handle(Request::Register {
+            node: NodeRegistration {
+                name: "fed2".into(),
+                address: "127.0.0.2".into(),
+                cpu_total: 8,
+                memory_bytes: 23 * 1024 * 1024 * 1024,
+                gpu_total: 0,
+                scratch: "/tmp/scratch".into(),
+                gpu_devices: vec![],
+                capabilities: vec![],
+            },
+        })
+        .unwrap();
+    // Occupy 4 of 8 CPUs on fed2 and 20 of 24 CPUs on fed1.
+    let mut occ1 = spec("occ1", 20);
+    occ1.requested_node = Some("fed1".into());
+    server
+        .handle(Request::Submit {
+            request_id: None,
+            spec: occ1,
+        })
+        .unwrap();
+    assert!(server.poll("fed1").unwrap().is_some());
+    let mut occ2 = spec("occ2", 4);
+    occ2.requested_node = Some("fed2".into());
+    server
+        .handle(Request::Submit {
+            request_id: None,
+            spec: occ2,
+        })
+        .unwrap();
+    assert!(server.poll("fed2").unwrap().is_some());
+
+    // Submit an aged 6-CPU, 0-GPU task eligible for both nodes.
+    let mut big_spec = spec("big-cpu", 6);
+    big_spec.requested_node = None;
+    let Response::Submitted { task: big, .. } = server
+        .handle_as(
+            &Caller::User {
+                username: "bob".into(),
+                uid: 1001,
+                role: UserRole::User,
+            },
+            Request::Submit {
+                request_id: None,
+                spec: big_spec,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected submitted");
+    };
+    {
+        let old = (crate::now_seconds() - 120).to_string();
+        let conn = rusqlite::Connection::open(root.join("tri.db")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET created_at=?1 WHERE id=?2",
+            rusqlite::params![old, big.id],
+        )
+        .unwrap();
+    }
+    let mut small_spec = spec("small", 2);
+    small_spec.requested_node = None;
+    let Response::Submitted { task: small, .. } = server
+        .handle_as(
+            &Caller::User {
+                username: "carol".into(),
+                uid: 1002,
+                role: UserRole::User,
+            },
+            Request::Submit {
+                request_id: None,
+                spec: small_spec,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected submitted");
+    };
+    // CPU-only fed2 is pinned for the starving 0-GPU task and stops backfilling;
+    // GPU node fed1 is NOT drained by it and schedules small immediately.
+    assert!(server.poll("fed2").unwrap().is_none());
+    assert_eq!(server.poll("fed1").unwrap().unwrap().task.id, small.id);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn redaction_hides_error_history_events_and_external_lookup() {
+    let (server, root) = test_server("redaction-full");
+    let alice = Caller::User {
+        username: "alice".into(),
+        uid: 1000,
+        role: UserRole::User,
+    };
+    let bob = Caller::User {
+        username: "bob".into(),
+        uid: 1001,
+        role: UserRole::User,
+    };
+    let mut s = spec("secret-job", 1);
+    s.external_id = Some("alice-secret-ext".into());
+    let Response::Submitted { task, .. } = server
+        .handle_as(
+            &alice,
+            Request::Submit {
+                request_id: None,
+                spec: s,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected submitted");
+    };
+    let claimed = poll_assignment(&server).unwrap();
+    server
+        .handle(Request::Complete {
+            result: TaskResult {
+                id: task.id,
+                node: Some("fed1".into()),
+                state: TaskState::Fail,
+                exit_code: Some(1),
+                error: Some("failed opening /home/alice/secret.out".into()),
+                attempt: claimed.task.attempt,
+                lease_id: claimed.task.lease_id,
+            },
+        })
+        .unwrap();
+
+    // Non-owner Get redacts error.
+    let Response::Task(bob_view) = server
+        .handle_as(&bob, Request::Get { id: task.id })
+        .unwrap()
+    else {
+        panic!("expected task");
+    };
+    assert_eq!(bob_view.error.as_deref(), Some("<hidden>"));
+
+    // Non-owner History redacts event details.
+    let Response::History(bob_hist) = server
+        .handle_as(&bob, Request::History { id: task.id })
+        .unwrap()
+    else {
+        panic!("expected history");
+    };
+    assert!(
+        bob_hist
+            .events
+            .iter()
+            .all(|e| e.detail.as_deref().is_none_or(|d| d == "<hidden>"))
+    );
+
+    // Non-owner GetExternal must not confirm existence of another user's external_id.
+    let Response::Error(err) = server
+        .handle_as(
+            &bob,
+            Request::GetExternal {
+                external_id: "alice-secret-ext".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected not_found error");
+    };
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    // Owner still sees full error and external_id lookup.
+    let Response::Task(alice_view) = server
+        .handle_as(
+            &alice,
+            Request::GetExternal {
+                external_id: "alice-secret-ext".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected owner task");
+    };
+    assert_eq!(
+        alice_view.error.as_deref(),
+        Some("failed opening /home/alice/secret.out")
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

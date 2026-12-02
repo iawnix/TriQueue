@@ -14,9 +14,11 @@ use std::path::PathBuf;
 
 pub fn socket_path() -> PathBuf {
     std::env::var_os("TRI_SOCKET")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .map(|runtime| runtime.join("tri/server.sock"))
         })

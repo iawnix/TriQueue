@@ -85,8 +85,9 @@ pub fn parse_mail_events(input: &str) -> anyhow::Result<Vec<String>> {
         }
         match token.as_str() {
             "none" => {
-                anyhow::ensure!(
+                crate::api_ensure!(
                     selected.is_empty(),
+                    invalid_request,
                     "'none' cannot be combined with other mail events"
                 );
                 return Ok(Vec::new());
@@ -299,6 +300,9 @@ impl Task {
         copy.external_id = None;
         copy.stdout_path = HIDDEN.to_owned();
         copy.stderr_path = HIDDEN.to_owned();
+        if copy.error.is_some() {
+            copy.error = Some(HIDDEN.to_owned());
+        }
         copy.lease_id = None;
         copy.lease_expires_at = None;
         copy
