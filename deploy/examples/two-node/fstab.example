@@ -1,3 +1,4 @@
-# FED2: mount the shared software and data at the same paths.
-192.168.31.243:/home/iaw/soft /home/iaw/soft nfs4 ro,_netdev,x-systemd.automount 0 0
-192.168.31.243:/DATA          /DATA          nfs4 rw,_netdev,x-systemd.automount 0 0
+# Peer host: mount the shared software and data at the same paths as on the server host.
+# Replace SERVER_IP, SOFT_DIR, and DATA_DIR (setup-peer-host.sh does this for you).
+SERVER_IP:SOFT_DIR SOFT_DIR nfs4 ro,_netdev,x-systemd.automount 0 0
+SERVER_IP:DATA_DIR DATA_DIR nfs4 rw,_netdev,x-systemd.automount 0 0

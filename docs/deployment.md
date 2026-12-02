@@ -46,19 +46,80 @@ using the [source installation instructions](../README.md#install-from-source).
 
 ## Connections and authentication
 
-Set the same nonempty random `TRI_NODE_TOKEN` (legacy `TRI_AUTH_TOKEN` is also
-accepted as a fallback) in the server and all compute clients. For example,
-generate a token locally with `openssl rand -hex 32`, then place it in the
-environment files described below. Protect those files with mode `600`.
+Compute clients talk to the server over TCP. Protect that channel in two ways:
+authenticate the **nodes** with tokens, and authenticate the **server** (and
+encrypt the traffic) with TLS.
+
+### Node tokens
+
+The simplest setup is one shared random `TRI_NODE_TOKEN` (legacy
+`TRI_AUTH_TOKEN` is also accepted) on the server and every compute client.
+Generate it with `openssl rand -hex 32` and keep env files at mode `600`.
+
+For more than a couple of nodes, prefer **per-node tokens**: point the server's
+`TRI_NODE_TOKENS_FILE` at a mode-`600` file with one `<node-name> <token>` line
+per node, and give each client only its own token as `TRI_NODE_TOKEN`:
+
+```text
+# /etc/tri/node-tokens (owner tri, mode 600)
+gpu01 3f9c…64 hex characters…
+gpu02 a71e…64 hex characters…
+```
+
+A node authenticated with a per-node token can only register, poll, heartbeat,
+reconcile, and complete tasks under its own name, so a leaked token exposes one
+node rather than the whole cluster. A shared token, if also set, keeps working
+during migration.
 
 Set the server's `TRI_SERVER_ADDR` to its private interface and port, such as
 `192.0.2.10:7400` (replace this documentation address). Compute clients use that
 same server address. Permit the port only from intended compute nodes. When
-binding any non-loopback address, `tri-server` refuses to start without
-`TRI_NODE_TOKEN` (fail-closed; override only for testing with
+binding any non-loopback address, `tri-server` refuses to start without node
+authentication (fail-closed; override only for testing with
 `TRI_ALLOW_UNAUTHENTICATED_TCP=1`). TCP accepts compute-node RPCs only and
-rejects CLI requests. The protocol uses plain TCP; use a trusted private network
-or a protected tunnel when traffic crosses an untrusted network.
+rejects CLI requests.
+
+### TLS
+
+Without TLS, tokens and task specifications (commands, environment variables)
+cross the network in plaintext, and a compute client cannot tell the real server
+from an impostor. Because a root-owned client runs whatever the server assigns
+as the task's owner, **a root-owned client refuses to connect to a non-loopback
+server without TLS** unless you set `TRI_ALLOW_INSECURE_TRANSPORT=1` (only for
+links that are already encrypted and authenticated, such as WireGuard).
+
+Generate a self-signed certificate on the server host and pin its fingerprint on
+the clients:
+
+```bash
+sudo bash deploy/gen-tls-cert.sh /etc/tri/tls tri-server.example 192.0.2.10
+sudo chown -R root:tri /etc/tri/tls && sudo chmod 750 /etc/tri/tls && sudo chmod 640 /etc/tri/tls/server.key
+```
+
+```bash
+# /etc/tri/server.env
+TRI_TLS_CERT=/etc/tri/tls/server.crt
+TRI_TLS_KEY=/etc/tri/tls/server.key
+
+# /etc/tri/client.env on every compute node (value printed by the script and
+# logged by tri-server at startup)
+TRI_TLS_SERVER_FINGERPRINT=61:3d:…:89:45
+```
+
+If you already run a private CA, set `TRI_TLS_CA` (and, if the certificate name
+differs from the host in `TRI_SERVER_ADDR`, `TRI_TLS_SERVER_NAME`) on the
+clients instead of a fingerprint. Once TLS is enabled the node port accepts only
+TLS, so update all clients together. To rotate the certificate, generate a new
+one, update every client's fingerprint, then restart the server.
+
+### Connection limits
+
+The server allows at most 16 concurrent node connections per source address and
+32 CLI connections per local user, and a connection must finish its TLS
+handshake and hello within 10 seconds. These limits keep one misbehaving host or
+account from starving heartbeats from other nodes.
+
+### CLI access
 
 CLI tools always connect over the local server Unix socket and authenticate
 automatically via Linux kernel peer credentials (`SO_PEERCRED`). For multi-user
@@ -75,6 +136,38 @@ This creates a dedicated low-privilege `tri` service user/group, binds
 `/run/tri/server.sock` with mode `0660`, and stores `/etc/tri/server.env` with
 mode `640` (`root:tri`). When `TRI_SOCKET` is unset, CLI tools check
 `$XDG_RUNTIME_DIR/tri/server.sock` and fall back to `/run/tri/server.sock`.
+
+Because the CLI only uses this local socket, users run `tri` on the server host
+(for example over SSH); compute nodes do not accept CLI commands. `tri log` and
+the `l` key in `tri top` read log files directly, so logs must be on storage the
+server host can see (such as the shared NFS path) to be readable from there.
+
+### Scheduling policy
+
+Waiting tasks are ordered by **fair share**: users currently holding fewer GPUs,
+then fewer CPUs, are considered first; ties go to the oldest submission. Two
+optional server settings bound how much one user can take:
+
+| Variable | Effect |
+| --- | --- |
+| `TRI_USER_MAX_CPUS` | Most CPUs one user may hold at once |
+| `TRI_USER_MAX_GPUS` | Most GPUs one user may hold at once |
+
+To prevent large requests from starving behind a stream of small ones, once the
+oldest ready task has waited `TRI_RESERVE_AFTER_SECONDS` (default `600`, `0`
+disables) and still does not fit, nodes it could run on stop starting other
+tasks until enough resources drain for it. On a multi-node cluster several nodes
+may drain at once; lower the threshold or disable it if that idle time matters
+more than large-job latency.
+
+### Visibility
+
+Every user can list all tasks to see queue state, but for other users' tasks
+non-administrators see only the name, owner, state, resources, node, and times.
+Commands, working directories, environment variables, log paths, and lease
+tokens are hidden. Task environment variables are stored in the server's SQLite
+database; keep `TRI_DB` on local storage readable only by the server account
+(the system service uses a `0700` state directory).
 
 ## System-managed compute client (recommended)
 
@@ -258,7 +351,8 @@ in `DeviceAllow` entries.
 Back up the local database before upgrades, using SQLite's backup facilities
 or a copy made with the server stopped. Deploy server, CLI, and compute-client
 binaries from the same revision. The server migrates existing database schemas
-on startup. Drain jobs before adopting guarded execution: active legacy units
+on startup; the schema version is recorded in SQLite's `user_version`, and an
+older `tri-server` refuses to open a database written by a newer one. Drain jobs before adopting guarded execution: active legacy units
 without a verification guard will be stopped on reconciliation, and old queued
 tasks with zero memory must be cancelled and resubmitted with a positive memory
 reservation. Old zero-memory idempotency fingerprints do not match the new
@@ -287,7 +381,10 @@ expiry, retry behavior, and cancellation migration details.
 | Symptom | What to check |
 | --- | --- |
 | CLI cannot connect | Server status, Unix socket path (`TRI_SOCKET`, `$XDG_RUNTIME_DIR/tri/server.sock`, or `/run/tri/server.sock`), and socket permissions (`TRI_SOCKET_MODE`) |
-| Authentication fails | Identical nonempty `TRI_NODE_TOKEN` (or `TRI_AUTH_TOKEN`) values on server and compute clients, or user registration via `tri user ls` |
+| Authentication fails | Identical nonempty `TRI_NODE_TOKEN` (or `TRI_AUTH_TOKEN`) values on server and compute clients, the node's line in `TRI_NODE_TOKENS_FILE`, or user registration via `tri user ls` |
+| `node token is bound to …` | The client's `--name` must match the name paired with its token in `TRI_NODE_TOKENS_FILE` |
+| `the server requires TLS` / `fingerprint … does not match` | Set or update `TRI_TLS_SERVER_FINGERPRINT` on the client to the value `tri-server` logs at startup |
+| `refusing to run a root-owned compute client … without TLS` | Configure TLS (above), or set `TRI_ALLOW_INSECURE_TRANSPORT=1` only on an already-encrypted link |
 | No nodes are registered | Client service logs, server reachability, and authentication |
 | `tri node --check` fails | Run `tri-client --check` on that node; inspect actual delegation and device enforcement, or use system-managed execution |
 | Task stays in `wait` | Requested node, resource capacity, prerequisites, and node availability |
@@ -310,8 +407,9 @@ corresponding `tri-task-TASK_ID-ATTEMPT` unit in the selected manager's journal.
 For system-managed tasks, omit `--user` from service diagnostic commands. Set
 `RUST_LOG=tri=debug` in the service environment to increase application logging.
 
-## Original cluster examples
+## Two-node example
 
-The files directly under [`deploy/`](../deploy/README.md) describe the original
-FED1/FED2 deployment, including fixed usernames, network addresses, and NFS
-paths. They are site-specific examples, not the installation procedure above.
+[`deploy/examples/two-node/`](../deploy/examples/two-node/README.md) shows a
+complete two-host layout (shared NFS storage, user-level services, TLS, and
+per-node tokens) driven by a few variables. It is an example to adapt, not the
+installation procedure above.
