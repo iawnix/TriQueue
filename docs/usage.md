@@ -190,11 +190,14 @@ tri node --check
 tri top
 ```
 
-The `TIME` column in `tri ls` shows elapsed runtime as `HH:MM:SS`, or
-`D-HH:MM:SS` for jobs lasting more than a day. Tasks that have not started show
-`--`. `tri cancel` accepts multiple task IDs (`tri cancel 10 11 12`), and
-`tri wait <ID>` blocks until the task reaches a terminal state (exiting `0`
-only on `done`).
+By default, `tri ls` prints a one-line queue summary across all states followed
+by a table of active tasks (`wait` or currently reserving resources). Pass
+`-a`/`--all`, `--state`, or `-n`/`--limit N` to list completed and other
+terminal tasks directly without the summary line. The `TIME` column in `tri ls`
+shows elapsed runtime as `HH:MM:SS`, or `D-HH:MM:SS` for jobs lasting more than
+a day. Tasks that have not started show `--`. `tri cancel` accepts multiple task
+IDs (`tri cancel 10 11 12`), and `tri wait <ID>` blocks until the task reaches a
+terminal state (exiting `0` only on `done`).
 
 `tri top` opens a dashboard that refreshes in the background every 1.5 seconds
 (a slow server never freezes it). It starts with active tasks; press `a` to
@@ -210,7 +213,7 @@ switch to the most recent 500 tasks of any state. Keys:
 | `a` / `m` | Toggle active vs. recent tasks / all users vs. only yours |
 | `r` | Refresh now |
 | `?` | Show the key list |
-| `q` / `Esc` | Quit, or close a popup |
+| `q` / `Esc` / `Ctrl+C` | Quit (`q`/`Esc` closes an open popup first; `Ctrl+C` always quits) |
 
 ## Multi-user accounts and email notifications
 
@@ -237,10 +240,10 @@ tri sub --mail-type all -- python3 train.py
 ```
 
 Supported notification events are `begin`, `end`, `fail`, `cancel`, `all`, and
-`none`. Regular users can view all queued jobs, filter with `--mine` or
-`--user`, and cancel only their own tasks. For other users' tasks they see the
-name, owner, state, resources, node, and times; commands, working directories,
-environment variables, and log paths are shown as hidden.
+`none`. Regular users can view all queued jobs, filter with `--mine` or `--user`, and
+cancel only their own tasks. For other users' tasks they see the name, owner,
+state, resources, node, and times; commands, working directories, environment
+variables, log paths, error/event details, and external IDs are hidden.
 
 Cancellation of a running task is asynchronous. Check `cancel_confirmed` before
 assuming it has stopped; see [cancellation semantics](reference.md#cancellation-and-resource-reservations).

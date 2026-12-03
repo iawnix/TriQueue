@@ -17,7 +17,7 @@ See the [usage guide](usage.md) for examples and the
 | `TRI_ALLOW_UNAUTHENTICATED_TCP` | Unset | Set to `1` to explicitly override fail-closed non-loopback TCP check (testing only) |
 | `TRI_TLS_CERT` / `TRI_TLS_KEY` | Unset | PEM certificate chain and private key; enables TLS on the node port. The server logs the certificate's SHA-256 fingerprint at startup |
 | `TRI_USER_MAX_CPUS` / `TRI_USER_MAX_GPUS` | Unset (unlimited) | Most CPUs / GPUs one user may hold at once across the cluster |
-| `TRI_RESERVE_AFTER_SECONDS` | `600` | After this wait, the oldest ready task stops smaller tasks from backfilling nodes it fits on; `0` disables |
+| `TRI_RESERVE_AFTER_SECONDS` | `600` | After this wait, a ready task that still cannot fit stops lower-priority tasks from backfilling its pinned target node; `0` disables |
 | `TRI_ADMINS` | Unset | Comma-separated usernames bootstrapped as enabled `admin` users on server startup |
 | `TRI_SMTP_HOST` | Unset | SMTP server host; unset disables email notifications |
 | `TRI_SMTP_PORT` | `587` (`465` for `smtps`, `25` for `none`) | SMTP server port |

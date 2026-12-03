@@ -145,8 +145,9 @@ server host can see (such as the shared NFS path) to be readable from there.
 
 ### Scheduling policy
 
-Waiting tasks are ordered by **fair share**: users currently holding fewer GPUs,
-then fewer CPUs, are considered first; ties go to the oldest submission. Two
+Waiting tasks are ordered by **fair share**: on GPU nodes, users currently
+holding fewer GPUs (then fewer CPUs) are considered first; on CPU-only nodes,
+users holding fewer CPUs go first, with ties broken by oldest submission. Two
 optional server settings bound how much one user can take:
 
 | Variable | Effect |
@@ -154,21 +155,22 @@ optional server settings bound how much one user can take:
 | `TRI_USER_MAX_CPUS` | Most CPUs one user may hold at once |
 | `TRI_USER_MAX_GPUS` | Most GPUs one user may hold at once |
 
-To prevent large requests from starving behind a stream of small ones, once the
-oldest ready task has waited `TRI_RESERVE_AFTER_SECONDS` (default `600`, `0`
-disables) and still does not fit, nodes it could run on stop starting other
-tasks until enough resources drain for it. On a multi-node cluster several nodes
-may drain at once; lower the threshold or disable it if that idle time matters
-more than large-job latency.
+To prevent large requests from starving behind a stream of small ones, when a
+ready task in fair-share order has waited `TRI_RESERVE_AFTER_SECONDS` (default
+`600`, `0` disables) and still does not fit, the scheduler pins a single target
+node for it (preferring a CPU-only node for CPU-only jobs) and stops backfilling
+lower-priority tasks on that node until enough resources drain. Other nodes
+continue scheduling normally.
 
 ### Visibility
 
 Every user can list all tasks to see queue state, but for other users' tasks
 non-administrators see only the name, owner, state, resources, node, and times.
-Commands, working directories, environment variables, log paths, and lease
-tokens are hidden. Task environment variables are stored in the server's SQLite
-database; keep `TRI_DB` on local storage readable only by the server account
-(the system service uses a `0700` state directory).
+Commands, working directories, environment variables, log paths, error details
+(including event details in history), external IDs (and `--external-id`
+lookups), and lease tokens are hidden. Task environment variables are stored in
+the server's SQLite database; keep `TRI_DB` on local storage readable only by
+the server account (the system service uses a `0700` state directory).
 
 ## System-managed compute client (recommended)
 
