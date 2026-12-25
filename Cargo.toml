@@ -26,7 +26,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 libc = "0.2"
 crossterm = "0.29"
-lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 owo-colors = "4"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 ring = "0.17"
@@ -34,7 +34,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tracing = "0.1"
