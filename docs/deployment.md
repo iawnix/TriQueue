@@ -139,7 +139,9 @@ mode `600` (`root:root`). When `TRI_SOCKET` is unset, CLI tools check
 `XDG_RUNTIME_DIR` is unset) and then try `/run/tri/server.sock` if the preferred
 socket cannot be connected. Set `TRI_SOCKET=/run/tri/server.sock` explicitly in
 long-running services that use the system deployment. The explicit path is
-authoritative and does not fall back to another socket.
+authoritative and does not fall back to another socket. Services and scripts
+that intentionally target a per-user server should also set their user socket
+explicitly to avoid switching schedulers during a user-server restart.
 
 Because the CLI only uses this local socket, users run `tri` on the server host
 (for example over SSH); compute nodes do not accept CLI commands. `tri log` and

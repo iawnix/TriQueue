@@ -1,23 +1,51 @@
 use crate::protocol::{PROTOCOL_VERSION, Request, Response};
 use crate::{socket_path, tcp_addr};
 use anyhow::{Context, Result};
+use std::io::{Error, ErrorKind};
+use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 
-fn local_socket_candidates(
-    explicit: Option<std::path::PathBuf>,
-    preferred: std::path::PathBuf,
-) -> Vec<std::path::PathBuf> {
+fn local_socket_candidates(explicit: Option<PathBuf>, preferred: PathBuf) -> Vec<PathBuf> {
     if let Some(socket) = explicit {
         return vec![socket];
     }
 
-    let system_socket = std::path::PathBuf::from("/run/tri/server.sock");
+    let system_socket = PathBuf::from("/run/tri/server.sock");
     if preferred == system_socket {
         vec![preferred]
     } else {
         vec![preferred, system_socket]
     }
+}
+
+fn should_try_next_socket(error: &Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
+}
+
+async fn connect_local_socket(candidates: &[PathBuf]) -> Result<UnixStream> {
+    let mut failures = Vec::with_capacity(candidates.len());
+
+    for (index, socket) in candidates.iter().enumerate() {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                failures.push(format!("{}: {error}", socket.display()));
+                if index + 1 < candidates.len() && should_try_next_socket(&error) {
+                    continue;
+                }
+                anyhow::bail!(
+                    "connecting to local tri-server socket failed; tried {}",
+                    failures.join("; ")
+                );
+            }
+        }
+    }
+
+    unreachable!("local socket candidates cannot be empty")
 }
 
 fn node_auth_token() -> Option<String> {
@@ -34,28 +62,19 @@ fn node_auth_token() -> Option<String> {
 pub async fn local(request: &Request) -> Result<Response> {
     let explicit = std::env::var_os("TRI_SOCKET")
         .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from);
-    let candidates = local_socket_candidates(explicit, socket_path());
-    let mut failures = Vec::with_capacity(candidates.len());
-
-    for socket in candidates {
-        match UnixStream::connect(&socket).await {
-            Ok(stream) => {
-                return tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    exchange_with_token(stream, request, None),
-                )
-                .await
-                .context("server request timed out after 20 seconds")?;
-            }
-            Err(error) => failures.push(format!("{}: {error}", socket.display())),
-        }
-    }
-
-    anyhow::bail!(
-        "could not connect to a local tri-server socket; tried {}",
-        failures.join("; ")
+        .map(PathBuf::from);
+    let candidates = if let Some(socket) = explicit {
+        vec![socket]
+    } else {
+        local_socket_candidates(None, socket_path())
+    };
+    let stream = connect_local_socket(&candidates).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        exchange_with_token(stream, request, None),
     )
+    .await
+    .context("server request timed out after 20 seconds")?
 }
 
 pub async fn tcp(request: &Request) -> Result<Response> {
@@ -181,8 +200,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::local_socket_candidates;
+    use super::{connect_local_socket, local_socket_candidates, should_try_next_socket};
+    use std::io::{Error, ErrorKind};
     use std::path::PathBuf;
+    use tokio::net::UnixListener;
 
     #[test]
     fn explicit_socket_is_authoritative() {
@@ -213,5 +234,39 @@ mod tests {
         let candidates = local_socket_candidates(None, PathBuf::from("/run/tri/server.sock"));
 
         assert_eq!(candidates, vec![PathBuf::from("/run/tri/server.sock")]);
+    }
+
+    #[test]
+    fn only_missing_or_refused_sockets_trigger_fallback() {
+        assert!(should_try_next_socket(&Error::from(ErrorKind::NotFound)));
+        assert!(should_try_next_socket(&Error::from(
+            ErrorKind::ConnectionRefused
+        )));
+        assert!(!should_try_next_socket(&Error::from(ErrorKind::WouldBlock)));
+        assert!(!should_try_next_socket(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[tokio::test]
+    async fn stale_socket_falls_back_to_live_socket() {
+        let root =
+            std::env::temp_dir().join(format!("tri-client-socket-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stale = root.join("stale.sock");
+        let live = root.join("live.sock");
+
+        {
+            let listener = UnixListener::bind(&stale).unwrap();
+            drop(listener);
+        }
+        let listener = UnixListener::bind(&live).unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+
+        let stream = connect_local_socket(&[stale, live]).await.unwrap();
+        drop(stream);
+        let _ = accept.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

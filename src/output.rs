@@ -299,21 +299,30 @@ pub fn users_json(users: &[UserInfo]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn json_error(error: &anyhow::Error) -> ! {
+fn json_error_details(error: &anyhow::Error) -> (String, String, bool) {
     let (code, message, retryable) =
         if let Some(api) = error.downcast_ref::<crate::protocol::ApiError>() {
-            (api.code.as_str(), api.message.clone(), api.retryable)
+            (
+                api.code.as_str().to_owned(),
+                api.message.clone(),
+                api.retryable,
+            )
         } else {
             let message = error.to_string();
             let is_transport = message.contains("connecting to ")
                 || message.contains("timed out")
                 || message.contains("closed the connection");
             if is_transport {
-                ("unavailable", message, true)
+                ("unavailable".to_owned(), message, true)
             } else {
-                ("invalid_request", message, false)
+                ("invalid_request".to_owned(), message, false)
             }
         };
+    (code, message, retryable)
+}
+
+pub fn json_error(error: &anyhow::Error) -> ! {
+    let (code, message, retryable) = json_error_details(error);
     println!(
         "{}",
         serde_json::json!({
@@ -325,4 +334,21 @@ pub fn json_error(error: &anyhow::Error) -> ! {
         })
     );
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_error_details;
+
+    #[test]
+    fn socket_connection_errors_are_retryable_transport_errors() {
+        let error = anyhow::anyhow!(
+            "connecting to local tri-server socket failed; tried /run/tri/server.sock: refused"
+        );
+
+        let (code, message, retryable) = json_error_details(&error);
+        assert_eq!(code, "unavailable");
+        assert!(message.contains("connecting to "));
+        assert!(retryable);
+    }
 }
