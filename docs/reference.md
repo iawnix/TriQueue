@@ -9,7 +9,7 @@ See the [usage guide](usage.md) for examples and the
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, `/run/user/<uid>/tri/server.sock`, then `/run/tri/server.sock` (CLI fallback) | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`) |
+| `TRI_SOCKET` | `$XDG_RUNTIME_DIR/tri/server.sock`, `/run/user/<uid>/tri/server.sock`, then `/run/tri/server.sock` (CLI fallback when the preferred socket cannot be connected) | Server Unix socket; required for CLI commands (authenticates via `SO_PEERCRED`). An explicit value is authoritative. |
 | `TRI_SOCKET_MODE` | `0600` | Octal permission mode for the server Unix socket (e.g. `0666` or `0660` for multi-user) |
 | `TRI_SERVER_ADDR` | `127.0.0.1:7400` | Server TCP bind address and destination for compute clients |
 | `TRI_NODE_TOKEN` | Unset (falls back to `TRI_AUTH_TOKEN`) | Shared token for compute-node TCP authentication (required when binding non-loopback) |

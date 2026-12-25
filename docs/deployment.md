@@ -136,7 +136,10 @@ This creates a dedicated low-privilege `tri` service user/group, binds
 `/run/tri/server.sock` with mode `0660`, and stores `/etc/tri/server.env` with
 mode `600` (`root:root`). When `TRI_SOCKET` is unset, CLI tools check
 `$XDG_RUNTIME_DIR/tri/server.sock` (or `/run/user/<uid>/tri/server.sock` when
-`XDG_RUNTIME_DIR` is unset) and fall back to `/run/tri/server.sock`.
+`XDG_RUNTIME_DIR` is unset) and then try `/run/tri/server.sock` if the preferred
+socket cannot be connected. Set `TRI_SOCKET=/run/tri/server.sock` explicitly in
+long-running services that use the system deployment. The explicit path is
+authoritative and does not fall back to another socket.
 
 Because the CLI only uses this local socket, users run `tri` on the server host
 (for example over SSH); compute nodes do not accept CLI commands. `tri log` and

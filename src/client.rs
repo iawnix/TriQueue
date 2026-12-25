@@ -4,6 +4,22 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 
+fn local_socket_candidates(
+    explicit: Option<std::path::PathBuf>,
+    preferred: std::path::PathBuf,
+) -> Vec<std::path::PathBuf> {
+    if let Some(socket) = explicit {
+        return vec![socket];
+    }
+
+    let system_socket = std::path::PathBuf::from("/run/tri/server.sock");
+    if preferred == system_socket {
+        vec![preferred]
+    } else {
+        vec![preferred, system_socket]
+    }
+}
+
 fn node_auth_token() -> Option<String> {
     std::env::var("TRI_NODE_TOKEN")
         .ok()
@@ -16,33 +32,30 @@ fn node_auth_token() -> Option<String> {
 }
 
 pub async fn local(request: &Request) -> Result<Response> {
-    let socket = if std::env::var_os("TRI_SOCKET").is_some_and(|v| !v.is_empty()) {
-        socket_path()
-    } else {
-        let preferred = socket_path();
-        if preferred.exists() {
-            preferred
-        } else {
-            let system_socket = std::path::PathBuf::from("/run/tri/server.sock");
-            if system_socket.exists() {
-                system_socket
-            } else {
-                preferred
+    let explicit = std::env::var_os("TRI_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let candidates = local_socket_candidates(explicit, socket_path());
+    let mut failures = Vec::with_capacity(candidates.len());
+
+    for socket in candidates {
+        match UnixStream::connect(&socket).await {
+            Ok(stream) => {
+                return tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    exchange_with_token(stream, request, None),
+                )
+                .await
+                .context("server request timed out after 20 seconds")?;
             }
+            Err(error) => failures.push(format!("{}: {error}", socket.display())),
         }
-    };
-    let stream = UnixStream::connect(&socket).await.with_context(|| {
-        format!(
-            "connecting to {} (CLI commands require the local tri-server Unix socket)",
-            socket.display()
-        )
-    })?;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        exchange_with_token(stream, request, None),
+    }
+
+    anyhow::bail!(
+        "could not connect to a local tri-server socket; tried {}",
+        failures.join("; ")
     )
-    .await
-    .context("server request timed out after 20 seconds")?
 }
 
 pub async fn tcp(request: &Request) -> Result<Response> {
@@ -164,4 +177,41 @@ where
     );
     let line = std::str::from_utf8(&buf).context("response is not valid UTF-8")?;
     serde_json::from_str(line.trim()).context("invalid response from server")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_socket_candidates;
+    use std::path::PathBuf;
+
+    #[test]
+    fn explicit_socket_is_authoritative() {
+        let candidates = local_socket_candidates(
+            Some(PathBuf::from("/custom/tri.sock")),
+            PathBuf::from("/run/user/1000/tri/server.sock"),
+        );
+
+        assert_eq!(candidates, vec![PathBuf::from("/custom/tri.sock")]);
+    }
+
+    #[test]
+    fn default_socket_falls_back_to_system_socket() {
+        let candidates =
+            local_socket_candidates(None, PathBuf::from("/run/user/1000/tri/server.sock"));
+
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/run/user/1000/tri/server.sock"),
+                PathBuf::from("/run/tri/server.sock"),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_socket_is_not_duplicated() {
+        let candidates = local_socket_candidates(None, PathBuf::from("/run/tri/server.sock"));
+
+        assert_eq!(candidates, vec![PathBuf::from("/run/tri/server.sock")]);
+    }
 }
