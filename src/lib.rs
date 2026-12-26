@@ -5,6 +5,7 @@ pub mod output;
 pub mod protocol;
 pub mod resources;
 pub mod server;
+pub mod skill;
 pub mod store;
 pub mod tls;
 pub mod tui;

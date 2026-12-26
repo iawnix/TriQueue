@@ -120,6 +120,7 @@ flag (`tri log` and `tri top` reject `--json` explicitly).
 | `tri admin confirm-stopped ... --json` | Updated task object |
 | `tri admin clean --json` | Object with `removed` count |
 | `tri admin test-mail --json` | Object with delivery `message` |
+| `tri skill <install\|status\|uninstall\|print> --json` | Skill installation/status object or embedded markdown |
 
 Task objects include `id`, `owner`, `spec`, `state`, `node`, resource assignments,
 `attempt`, `lease_id`, `lease_expires_at`, timestamps, `exit_code`, `error`,

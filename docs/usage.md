@@ -248,6 +248,27 @@ variables, log paths, error/event details, and external IDs are hidden.
 Cancellation of a running task is asynchronous. Check `cancel_confirmed` before
 assuming it has stopped; see [cancellation semantics](reference.md#cancellation-and-resource-reservations).
 
+## AI agent skill (Codex, Antigravity, Pi, DeepSeek Harness)
+
+TriQueue ships an open-standard `SKILL.md` bundle embedded inside the `tri`
+binary (source in [`skills/triqueue/`](../skills/triqueue/)) so AI coding agents
+can inspect cluster capacity, submit idempotent jobs, wait on short runs, and
+diagnose failures safely:
+
+```bash
+tri skill install                                   # User-level: ~/.agents/skills + ~/.gemini/config/skills
+tri skill install --project                         # Project-level: ./.agents/skills/triqueue (all 4 platforms)
+tri skill install --target codex,antigravity,pi,dsh # Optional platform-specific directories
+tri skill status
+tri skill uninstall
+```
+
+Default user-level installation writes `~/.agents/skills/triqueue` (natively
+discovered by Codex, Pi, and DeepSeek Harness) and
+`~/.gemini/config/skills/triqueue` (natively discovered by Antigravity),
+avoiding duplicate skill copies. Re-run `tri skill install` after upgrading
+`tri` to keep the skill synchronized.
+
 ## Clean up task records
 
 ```bash
