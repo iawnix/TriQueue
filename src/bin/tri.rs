@@ -310,7 +310,7 @@ struct SkillArgs {
 enum SkillCommand {
     /// Install or update the TriQueue agent skill for Codex, Antigravity, Pi, and DeepSeek Harness.
     Install {
-        /// Target locations: auto (default: agents+antigravity), agents, antigravity, codex, pi, dsh.
+        /// Target locations: auto (default: agents+antigravity), all, agents, antigravity, codex, pi, dsh.
         #[arg(long, value_delimiter = ',')]
         target: Vec<SkillTarget>,
         /// Install into the current project's .agents/skills/triqueue (shared by all four platforms).
@@ -331,7 +331,7 @@ enum SkillCommand {
     },
     /// Remove the installed TriQueue agent skill.
     Uninstall {
-        /// Target locations to remove (defaults to auto: agents+antigravity, or .agents with --project).
+        /// Target locations to remove (defaults to canonical targets plus any detected optional targets; use 'all' for every target).
         #[arg(long, value_delimiter = ',')]
         target: Vec<SkillTarget>,
         /// Remove from the project's .agents/skills/triqueue instead of user-level directories.
@@ -887,6 +887,30 @@ fn resolve_skill_scope(project: bool, dir: Option<PathBuf>) -> Result<SkillScope
     }
 }
 
+fn format_ready_platforms(entries: &[skill::InstallEntry]) -> Option<String> {
+    let ordered = [
+        ("codex", "Codex ($triqueue)"),
+        ("pi", "Pi (/skill:triqueue)"),
+        ("antigravity", "Antigravity"),
+        ("deepseek-harness", "DeepSeek Harness"),
+    ];
+    let labels: Vec<&str> = ordered
+        .into_iter()
+        .filter(|(id, _)| {
+            entries
+                .iter()
+                .any(|entry| entry.platforms.iter().any(|p| p == id))
+        })
+        .map(|(_, label)| label)
+        .collect();
+    match labels.as_slice() {
+        [] => None,
+        [only] => Some((*only).to_owned()),
+        [first, second] => Some(format!("{first} and {second}")),
+        [head @ .., last] => Some(format!("{}, and {last}", head.join(", "))),
+    }
+}
+
 fn run_skill(args: SkillArgs, json: bool) -> Result<()> {
     match args.command {
         SkillCommand::Install {
@@ -894,8 +918,8 @@ fn run_skill(args: SkillArgs, json: bool) -> Result<()> {
             project,
             dir,
         } => {
-            let env = SkillEnv::from_env()?;
             let scope = resolve_skill_scope(project, dir)?;
+            let env = SkillEnv::for_scope(&scope)?;
             let entries = skill::install(&env, &scope, &target)?;
             if json {
                 println!(
@@ -917,14 +941,14 @@ fn run_skill(args: SkillArgs, json: bool) -> Result<()> {
                         entry.platforms.join(", ")
                     );
                 }
-                println!(
-                    "\nReady for Codex ($triqueue), Pi (/skill:triqueue), Antigravity, and DeepSeek Harness."
-                );
+                if let Some(ready) = format_ready_platforms(&entries) {
+                    println!("\nReady for {ready}.");
+                }
             }
         }
         SkillCommand::Status { project, dir } => {
-            let env = SkillEnv::from_env()?;
             let scope = resolve_skill_scope(project, dir)?;
+            let env = SkillEnv::for_scope(&scope)?;
             let entries = skill::status(&env, &scope);
             if json {
                 println!(
@@ -953,14 +977,15 @@ fn run_skill(args: SkillArgs, json: bool) -> Result<()> {
             project,
             dir,
         } => {
-            let env = SkillEnv::from_env()?;
             let scope = resolve_skill_scope(project, dir)?;
+            let env = SkillEnv::for_scope(&scope)?;
             let entries = skill::uninstall(&env, &scope, &target)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "skill": skill::SKILL_NAME,
+                        "version": skill::SKILL_VERSION,
                         "scope": if project { "project" } else { "user" },
                         "entries": entries,
                     }))?
@@ -1320,6 +1345,9 @@ mod tests {
 
         let parsed =
             Cli::try_parse_from(["tri", "skill", "status", "--project", "--dir", "/tmp"]).unwrap();
+        assert!(matches!(parsed.command, Command::Skill(_)));
+
+        let parsed = Cli::try_parse_from(["tri", "skill", "uninstall", "--target", "all"]).unwrap();
         assert!(matches!(parsed.command, Command::Skill(_)));
 
         let parsed = Cli::try_parse_from(["tri", "skill", "print"]).unwrap();

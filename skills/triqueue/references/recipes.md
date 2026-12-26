@@ -86,10 +86,10 @@ tri sub --env "HF_TOKEN=$HF_TOKEN" --chdir /shared/exp --json -- python3 downloa
 # tri sub -- python3 download.py --token "$HF_TOKEN"
 ```
 
-## 6. Short Smoke Test + Failure Triage
+## 6. Short GPU Smoke Test + Failure Triage
 
 ```bash
-task_id=$(tri sub -n smoke -c 1 -m 1G --timeout 60 --json -- python3 -c "import torch; print(torch.cuda.is_available())" | jq -r '.task.id')
+task_id=$(tri sub -n smoke -c 1 -m 1G -g 1 --timeout 60 --json -- python3 -c "import torch; print(torch.cuda.is_available())" | jq -r '.task.id')
 if ! tri wait "$task_id" --json; then
   tri show "$task_id" --history --events --json
   tri log "$task_id"

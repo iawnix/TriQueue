@@ -64,4 +64,5 @@ On error with `--json`, `tri` prints:
 - `TRI_TASK_ID`: Numeric task ID
 - `TRI_SCRATCH` / `TMPDIR`: Node-local temporary directory (isolated per user in multi-user mode)
 - `TRI_JOB_CWD`: Submitted working directory (when set)
-- `CUDA_VISIBLE_DEVICES` / `NVIDIA_VISIBLE_DEVICES`: Assigned GPU indices (`void` when 0 GPUs)
+- `CUDA_VISIBLE_DEVICES`: Assigned GPU indices (`""` when 0 GPUs)
+- `NVIDIA_VISIBLE_DEVICES`: Assigned GPU indices (`void` when 0 GPUs)

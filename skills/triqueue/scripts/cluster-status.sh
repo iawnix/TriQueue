@@ -4,20 +4,49 @@
 set -euo pipefail
 
 if ! command -v tri >/dev/null 2>&1; then
-  printf '{"error":"tri CLI not found in PATH"}\n'
+  printf '{"error":{"code":"not_found","message":"tri CLI not found in PATH","retryable":false}}\n'
   exit 1
 fi
 
-run_json() {
-  local out
-  if out=$("$@" 2>&1); then
-    printf '%s' "$out"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+json_string() {
+  local text="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$text" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))'
   else
+    text=${text//\\/\\\\}
+    text=${text//\"/\\\"}
+    text=${text//$'\n'/\\n}
+    text=${text//$'\r'/\\r}
+    text=${text//$'\t'/\\t}
+    printf '"%s"' "$text"
+  fi
+}
+
+run_json() {
+  local stdout_file="$tmpdir/stdout"
+  local stderr_file="$tmpdir/stderr"
+  local out err
+
+  if "$@" >"$stdout_file" 2>"$stderr_file"; then
+    out=$(cat "$stdout_file")
+    if [[ "$out" == \{* || "$out" == \[* ]]; then
+      printf '%s' "$out"
+    else
+      err=$(cat "$stderr_file")
+      printf '{"error":{"code":"internal","message":%s,"retryable":false}}' \
+        "$(json_string "${err:-unexpected non-JSON output from tri}")"
+    fi
+  else
+    out=$(cat "$stdout_file")
+    err=$(cat "$stderr_file")
     if [[ "$out" == \{* ]]; then
       printf '%s' "$out"
     else
-      printf '{"error":{"code":"unavailable","message":%s,"retryable":true}}' \
-        "$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))' 2>/dev/null || printf '"command failed"')"
+      printf '{"error":{"code":"internal","message":%s,"retryable":false}}' \
+        "$(json_string "${err:-${out:-command failed}}")"
     fi
   fi
 }

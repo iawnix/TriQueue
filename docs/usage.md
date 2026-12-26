@@ -260,7 +260,7 @@ tri skill install                                   # User-level: ~/.agents/skil
 tri skill install --project                         # Project-level: ./.agents/skills/triqueue (all 4 platforms)
 tri skill install --target codex,antigravity,pi,dsh # Optional platform-specific directories
 tri skill status
-tri skill uninstall
+tri skill uninstall                                 # Removes canonical and any detected optional targets
 ```
 
 Default user-level installation writes `~/.agents/skills/triqueue` (natively

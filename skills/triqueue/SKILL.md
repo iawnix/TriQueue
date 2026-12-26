@@ -48,13 +48,11 @@ the local `tri` CLI.
 
 ### 1. Preflight (1 command)
 
-Run the bundled snapshot helper or query `tri` directly:
-
-```bash
-./scripts/cluster-status.sh
-```
-
-Or individually:
+Run the bundled snapshot helper [scripts/cluster-status.sh](./scripts/cluster-status.sh)
+(resolve its path relative to this `SKILL.md` directory, e.g.
+`~/.agents/skills/triqueue/scripts/cluster-status.sh` or
+`~/.gemini/config/skills/triqueue/scripts/cluster-status.sh`), or query `tri`
+directly:
 
 ```bash
 tri user me --json
@@ -66,22 +64,26 @@ Check from `tri node --json`:
 - `online == true` and `quarantined == false`
 - Available capacity: `cpu_total - cpu_used`, `gpu_total - gpu_used`,
   `memory_bytes - memory_used`
-- User eligibility in `capabilities` (`task_user:<you>` or `allow_user:<you>`)
+- User eligibility in `capabilities`: `task_user:<you>`, `allow_user:<you>`, or
+  an unresolved `allow_group:<group>` (without a matching
+  `allow_group_resolved:<group>`), or no user-policy capability entries
 
 If `tri user me --json` returns `permission_denied` ("not registered"), tell
 the user an administrator must register them (`tri user add <USERNAME>`).
 
 ### 2. Submit a Job
 
-Use `--request-id` (and `--external-id` for workflow steps) on expensive or
-non-idempotent jobs so retrying a lost response never launches a duplicate:
+Use a **fixed, pre-generated** `--request-id` (and `--external-id` for workflow
+steps) on expensive or non-idempotent jobs so retrying after a lost response
+reuses the exact same identifier and never launches a duplicate (do **not**
+regenerate it dynamically with `$(date +%s)` inside a retry):
 
 ```bash
 tri sub \
   -n train-v1 \
   -c 4 -m 16G -g 1 \
   --chdir /shared/project \
-  --request-id "train-v1-$(date +%s)" \
+  --request-id "train-v1-run-001" \
   --json -- python3 train.py
 ```
 
