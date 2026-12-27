@@ -321,6 +321,52 @@ pub struct UninstallEntry {
     pub removed: bool,
 }
 
+fn check_intermediate_subdirs_are_real_dirs(skill_dir: &Path, relative_path: &str) -> bool {
+    let Some(parent) = Path::new(relative_path).parent() else {
+        return true;
+    };
+    let mut cur = skill_dir.to_path_buf();
+    for component in parent.components() {
+        cur.push(component);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn ensure_safe_intermediate_subdirs(skill_dir: &Path, relative_path: &str) -> Result<()> {
+    let Some(parent) = Path::new(relative_path).parent() else {
+        return Ok(());
+    };
+    let mut cur = skill_dir.to_path_buf();
+    for component in parent.components() {
+        cur.push(component);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "refusing to follow symlink directory {}; remove it first",
+                    cur.display()
+                );
+            }
+            Ok(meta) if !meta.is_dir() => {
+                bail!("refusing to overwrite non-directory path {}", cur.display());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .with_context(|| format!("creating directory {}", cur.display()))?;
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("inspecting directory {}", cur.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn bundle_state(skill_dir: &Path) -> &'static str {
     let meta = match fs::symlink_metadata(skill_dir) {
         Ok(meta) => meta,
@@ -334,6 +380,9 @@ fn bundle_state(skill_dir: &Path) -> &'static str {
         return "invalid";
     }
     for file in BUNDLED_FILES {
+        if !check_intermediate_subdirs_are_real_dirs(skill_dir, file.relative_path) {
+            return "outdated";
+        }
         let path = skill_dir.join(file.relative_path);
         let file_meta = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => meta,
@@ -382,12 +431,12 @@ fn write_bundle(skill_dir: &Path) -> Result<&'static str> {
         return Ok("unchanged");
     }
 
+    fs::create_dir_all(skill_dir)
+        .with_context(|| format!("creating directory {}", skill_dir.display()))?;
+
     for file in BUNDLED_FILES {
+        ensure_safe_intermediate_subdirs(skill_dir, file.relative_path)?;
         let dest = skill_dir.join(file.relative_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating directory {}", parent.display()))?;
-        }
         if let Ok(meta) = fs::symlink_metadata(&dest) {
             if meta.file_type().is_symlink() {
                 bail!(
@@ -755,6 +804,32 @@ mod tests {
         assert_eq!(
             fs::read_to_string(source_repo.join("SKILL.md")).unwrap(),
             "local-dev-copy"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intermediate_symlink_subdir_is_rejected_without_writing_outside() {
+        use std::os::unix::fs::symlink;
+
+        let (root, env) = temp_env("intermediate-symlink");
+        let external_dir = root.join("external-target");
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let skill_dir = env.home.join(".agents/skills/triqueue");
+        fs::create_dir_all(&skill_dir).unwrap();
+        symlink(&external_dir, skill_dir.join("scripts")).unwrap();
+
+        let err = install(&env, &SkillScope::User, &[SkillTarget::Agents]).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink directory"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !external_dir.join("cluster-status.sh").exists(),
+            "must not write through symlinked subdirectory"
         );
 
         let _ = fs::remove_dir_all(root);

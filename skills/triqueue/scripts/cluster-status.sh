@@ -25,6 +25,16 @@ json_string() {
   fi
 }
 
+is_valid_json() {
+  local payload="$1"
+  [[ -n "$payload" ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$payload" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1
+  else
+    [[ "$payload" == \{* || "$payload" == \[* ]]
+  fi
+}
+
 run_json() {
   local stdout_file="$tmpdir/stdout"
   local stderr_file="$tmpdir/stderr"
@@ -32,7 +42,7 @@ run_json() {
 
   if "$@" >"$stdout_file" 2>"$stderr_file"; then
     out=$(cat "$stdout_file")
-    if [[ "$out" == \{* || "$out" == \[* ]]; then
+    if is_valid_json "$out"; then
       printf '%s' "$out"
     else
       err=$(cat "$stderr_file")
@@ -42,7 +52,7 @@ run_json() {
   else
     out=$(cat "$stdout_file")
     err=$(cat "$stderr_file")
-    if [[ "$out" == \{* ]]; then
+    if [[ "$out" == \{* ]] && is_valid_json "$out"; then
       printf '%s' "$out"
     else
       printf '{"error":{"code":"internal","message":%s,"retryable":false}}' \
