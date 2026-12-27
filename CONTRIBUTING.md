@@ -42,6 +42,7 @@ as root with `--task-user ACCOUNT --check` and representative queue tasks.
 | `src/model.rs`, `src/protocol.rs` | Shared types and wire protocol |
 | `src/client.rs` | Connections and protocol exchange |
 | `src/output.rs`, `src/tui.rs` | Command output and dashboard |
+| `src/skill.rs`, `skills/triqueue/` | Embedded Agent Skill bundle and `tri skill` installer |
 | `tests/` | Integration tests |
 | `src/resources.rs` | Kernel limit verification and guarded execution |
 | `deploy/user/`, `deploy/system/` | User and system service templates |

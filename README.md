@@ -134,8 +134,20 @@ foreground client and server with Ctrl-C in their respective terminals.
 | `tri node` | List compute nodes and check runtime capabilities |
 | `tri user` | View/update your profile or manage users (admin) |
 | `tri admin` | Cluster administration (`confirm-stopped`, `clean`, `test-mail`) |
+| `tri skill` | Install or inspect the AI agent skill (Codex, Antigravity, Pi, DeepSeek Harness) |
 
 Run a command with `--help` for its options.
+
+## AI Agent Integration
+
+After installing `tri`, any cluster user can enable AI agent support for
+**Codex**, **Antigravity**, **Pi**, and **DeepSeek Harness** with one command:
+
+```bash
+tri skill install            # Install to ~/.agents/skills and ~/.gemini/config/skills
+tri skill install --project  # Or install into ./.agents/skills/triqueue for one repo
+tri skill status             # Verify installed paths and version alignment
+```
 
 ## Documentation
 

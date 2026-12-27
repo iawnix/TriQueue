@@ -8,6 +8,7 @@ use tri::client;
 use tri::model::{TaskSpec, UserRole, parse_mail_events};
 use tri::output;
 use tri::protocol::{Request, Response};
+use tri::skill::{self, SkillEnv, SkillScope, SkillTarget};
 use tri::{command_to_string, init_logging, parse_bytes, required_command};
 
 #[derive(Debug, Parser)]
@@ -49,6 +50,8 @@ enum Command {
     User(UserArgs),
     /// Cluster administration commands (administrator only).
     Admin(AdminArgs),
+    /// Install or inspect the AI agent skill for Codex, Antigravity, Pi, and DeepSeek Harness.
+    Skill(SkillArgs),
 }
 
 #[derive(Debug, Args)]
@@ -297,6 +300,51 @@ enum AdminCommand {
     },
 }
 
+#[derive(Debug, Args)]
+struct SkillArgs {
+    #[command(subcommand)]
+    command: SkillCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommand {
+    /// Install or update the TriQueue agent skill for Codex, Antigravity, Pi, and DeepSeek Harness.
+    Install {
+        /// Target locations: auto (default: agents+antigravity), all, agents, antigravity, codex, pi, dsh.
+        #[arg(long, value_delimiter = ',')]
+        target: Vec<SkillTarget>,
+        /// Install into the current project's .agents/skills/triqueue (shared by all four platforms).
+        #[arg(long)]
+        project: bool,
+        /// Explicit project directory when using --project (defaults to current working directory).
+        #[arg(long, value_name = "DIR", requires = "project")]
+        dir: Option<PathBuf>,
+    },
+    /// Show installation status for each supported agent skill directory.
+    Status {
+        /// Inspect project-level skill directories instead of user-level directories.
+        #[arg(long)]
+        project: bool,
+        /// Explicit project directory when using --project (defaults to current working directory).
+        #[arg(long, value_name = "DIR", requires = "project")]
+        dir: Option<PathBuf>,
+    },
+    /// Remove the installed TriQueue agent skill.
+    Uninstall {
+        /// Target locations to remove (defaults to canonical targets plus any detected optional targets; use 'all' for every target).
+        #[arg(long, value_delimiter = ',')]
+        target: Vec<SkillTarget>,
+        /// Remove from the project's .agents/skills/triqueue instead of user-level directories.
+        #[arg(long)]
+        project: bool,
+        /// Explicit project directory when using --project (defaults to current working directory).
+        #[arg(long, value_name = "DIR", requires = "project")]
+        dir: Option<PathBuf>,
+    },
+    /// Print the embedded SKILL.md to stdout.
+    Print,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -323,6 +371,7 @@ async fn main() -> Result<()> {
         Command::Node(args) => run_node(args, json).await,
         Command::User(args) => run_user(args, json).await,
         Command::Admin(args) => run_admin(args, json).await,
+        Command::Skill(args) => run_skill(args, json),
     };
     if let Err(error) = result {
         if json {
@@ -826,6 +875,150 @@ async fn run_admin(args: AdminArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn resolve_skill_scope(project: bool, dir: Option<PathBuf>) -> Result<SkillScope> {
+    if project {
+        let root = match dir {
+            Some(path) => path,
+            None => std::env::current_dir().context("resolving current working directory")?,
+        };
+        Ok(SkillScope::Project(root))
+    } else {
+        Ok(SkillScope::User)
+    }
+}
+
+fn format_ready_platforms(entries: &[skill::InstallEntry]) -> Option<String> {
+    let ordered = [
+        ("codex", "Codex ($triqueue)"),
+        ("pi", "Pi (/skill:triqueue)"),
+        ("antigravity", "Antigravity"),
+        ("deepseek-harness", "DeepSeek Harness"),
+    ];
+    let labels: Vec<&str> = ordered
+        .into_iter()
+        .filter(|(id, _)| {
+            entries
+                .iter()
+                .any(|entry| entry.platforms.iter().any(|p| p == id))
+        })
+        .map(|(_, label)| label)
+        .collect();
+    match labels.as_slice() {
+        [] => None,
+        [only] => Some((*only).to_owned()),
+        [first, second] => Some(format!("{first} and {second}")),
+        [head @ .., last] => Some(format!("{}, and {last}", head.join(", "))),
+    }
+}
+
+fn run_skill(args: SkillArgs, json: bool) -> Result<()> {
+    match args.command {
+        SkillCommand::Install {
+            target,
+            project,
+            dir,
+        } => {
+            let scope = resolve_skill_scope(project, dir)?;
+            let env = SkillEnv::for_scope(&scope)?;
+            let entries = skill::install(&env, &scope, &target)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "skill": skill::SKILL_NAME,
+                        "version": skill::SKILL_VERSION,
+                        "scope": if project { "project" } else { "user" },
+                        "entries": entries,
+                    }))?
+                );
+            } else {
+                for entry in &entries {
+                    println!(
+                        "{:<10} {:<12} {}  ({})",
+                        entry.state,
+                        entry.target,
+                        entry.path,
+                        entry.platforms.join(", ")
+                    );
+                }
+                if let Some(ready) = format_ready_platforms(&entries) {
+                    println!("\nReady for {ready}.");
+                }
+            }
+        }
+        SkillCommand::Status { project, dir } => {
+            let scope = resolve_skill_scope(project, dir)?;
+            let env = SkillEnv::for_scope(&scope)?;
+            let entries = skill::status(&env, &scope);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "skill": skill::SKILL_NAME,
+                        "version": skill::SKILL_VERSION,
+                        "scope": if project { "project" } else { "user" },
+                        "entries": entries,
+                    }))?
+                );
+            } else {
+                for entry in &entries {
+                    println!(
+                        "{:<10} {:<12} {}  ({})",
+                        entry.state,
+                        entry.target,
+                        entry.path,
+                        entry.platforms.join(", ")
+                    );
+                }
+            }
+        }
+        SkillCommand::Uninstall {
+            target,
+            project,
+            dir,
+        } => {
+            let scope = resolve_skill_scope(project, dir)?;
+            let env = SkillEnv::for_scope(&scope)?;
+            let entries = skill::uninstall(&env, &scope, &target)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "skill": skill::SKILL_NAME,
+                        "version": skill::SKILL_VERSION,
+                        "scope": if project { "project" } else { "user" },
+                        "entries": entries,
+                    }))?
+                );
+            } else {
+                for entry in &entries {
+                    let state = if entry.removed {
+                        "removed"
+                    } else {
+                        "not_found"
+                    };
+                    println!("{:<10} {:<12} {}", state, entry.target, entry.path);
+                }
+            }
+        }
+        SkillCommand::Print => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "skill": skill::SKILL_NAME,
+                        "version": skill::SKILL_VERSION,
+                        "content": skill::skill_markdown(),
+                    }))?
+                );
+            } else {
+                print!("{}", skill::skill_markdown());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_timeout(value: &str) -> Result<u64, String> {
     let timeout = value
         .parse::<u64>()
@@ -1137,5 +1330,27 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(parsed.command, Command::Admin(_)));
+
+        let parsed = Cli::try_parse_from([
+            "tri",
+            "skill",
+            "install",
+            "--target",
+            "codex,antigravity,pi,dsh",
+            "--json",
+        ])
+        .unwrap();
+        assert!(parsed.json);
+        assert!(matches!(parsed.command, Command::Skill(_)));
+
+        let parsed =
+            Cli::try_parse_from(["tri", "skill", "status", "--project", "--dir", "/tmp"]).unwrap();
+        assert!(matches!(parsed.command, Command::Skill(_)));
+
+        let parsed = Cli::try_parse_from(["tri", "skill", "uninstall", "--target", "all"]).unwrap();
+        assert!(matches!(parsed.command, Command::Skill(_)));
+
+        let parsed = Cli::try_parse_from(["tri", "skill", "print"]).unwrap();
+        assert!(matches!(parsed.command, Command::Skill(_)));
     }
 }

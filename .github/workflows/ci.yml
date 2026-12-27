@@ -32,7 +32,7 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Shell syntax
-        run: for f in deploy/*.sh deploy/examples/*/*.sh; do bash -n "$f"; done
+        run: for f in deploy/*.sh deploy/examples/*/*.sh skills/*/scripts/*.sh; do bash -n "$f"; done
 
   audit:
     runs-on: ubuntu-latest

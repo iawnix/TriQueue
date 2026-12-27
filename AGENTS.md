@@ -33,7 +33,7 @@ Run all CI checks locally before opening or updating a PR:
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-for f in deploy/*.sh deploy/examples/*/*.sh; do bash -n "$f"; done
+for f in deploy/*.sh deploy/examples/*/*.sh skills/*/scripts/*.sh; do bash -n "$f"; done
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the codebase layout and error-handling

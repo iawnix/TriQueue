@@ -59,4 +59,5 @@ systemctl enable --now tri-server.service
 
 echo "System server installed under user 'tri'."
 echo "Add local CLI users to group 'tri' (e.g. sudo usermod -aG tri <USER>), then register them with 'sudo tri user add <USER>'."
+echo "Users can enable AI agent integration (Codex, Antigravity, Pi, DeepSeek Harness) with: tri skill install"
 echo "Check: systemctl status tri-server.service"
